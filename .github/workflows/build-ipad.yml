@@ -565,6 +565,11 @@ jobs:
               func key(_ k: String)                // "1" "2" "3" "4" "q"
               func hold(_ k: String, _ on: Bool)   // "f" = block
               func release()
+              func retreat(_ side: Double)         // walk away from the enemy (side: -1 = away to the left)
+          }
+
+          extension BotInput {
+              func retreat(_ side: Double) {}
           }
 
           final class Box {
@@ -612,6 +617,7 @@ jobs:
               static let WALK_MAX_ANGLE = 0.20
               static let KEEP_SWINGING = 2.0
               static let MIN_CONF = 0.35
+              static let RETREAT_HP = 0.15        // this low (for sure): stop fighting, back away, block rushes
               static let SELF_SPOT = (0.49, 0.56)
           }
 
@@ -661,6 +667,7 @@ jobs:
               var downUntil = -1e9
               var thHist: [(Double, Double)] = []
               var spamStart: Double? = nil
+              var lowSince: Double? = nil
               var lastSpam = 0.0
               var lastHit = -1e9
               var hpHist: [(Double, Double)] = []
@@ -923,6 +930,23 @@ jobs:
                       return
                   }
                   blockSet(false)
+                  // almost dead: stay alive (health comes back slowly out of combat)
+                  let hpNow = hpHist.last?.1 ?? 1.0
+                  lowSince = hpNow < Cfg.RETREAT_HP ? (lowSince ?? now) : nil
+                  let veryLow = lowSince != nil && now - lowSince! >= 0.5
+                  if veryLow, let t = t, closeEnemy || t.h >= 0.35 * unit, now >= busyUntil {
+                      let rushing = thHist.count >= 3 && t.h >= 0.6 * unit && t.h >= Cfg.RUSH_GROW * thHist[0].1
+                      if Cfg.BLOCK_ON && rushing && now >= blockOk {
+                          startBlock("almost dead and it's rushing me - BLOCK", now)
+                          return
+                      }
+                      state = "RETREAT"
+                      why = String(format: "hp %.0f%% - backing away instead of fighting", hpNow * 100)
+                      walkTo(false)
+                      inp.retreat(t.cx >= mx ? -1 : 1)
+                      aim(t.cx - mx, W, gain: 0.5)
+                      return
+                  }
                   if Cfg.BLOCK_ON && now >= blockOk && now >= busyUntil && closeEnemy {
                       var w: String? = nil
                       if hit && (now < counterReady || !counterOn) {
@@ -1421,6 +1445,10 @@ jobs:
 
               func setAim(_ a: (Double, Double)?) { aim = a }
 
+              private var retreatSide: Double? = nil
+              func retreat(_ side: Double) { retreatSide = side; acts.append("retreat") }
+              private var rxPrev = 0.0
+
               /// Set by the Saitama brain: left stick for this frame only (overrides walking).
               var stickOverride: (Double, Double)? = nil
 
@@ -1447,12 +1475,21 @@ jobs:
                       } else {
                           ly = -1
                       }
-                  } else if (state == "ATTACK" || state == "ENEMY DOWN"), let a = aim, abs(a.0) > 0.35 {
-                      // standing and punching but it's off to my side: nudge the stick at it so I turn to face it
+                  } else if let side = retreatSide {
+                      lx = 0.6 * side; ly = 0.8                  // back and away
+                  } else if (state == "ATTACK" || state == "ENEMY DOWN"), let a = aim {
+                      // no shift lock on controller: punches go where the CHARACTER faces, so keep a light
+                      // push on the stick toward the enemy - it turns me to face it (and creeps in a little)
                       let n = max(1e-6, (a.0 * a.0 + a.1 * a.1).squareRoot())
-                      lx = 0.45 * a.0 / n; ly = -0.45 * a.1 / n
+                      let m = abs(a.0) > 0.35 ? 0.45 : 0.3
+                      lx = m * a.0 / n; ly = -m * a.1 / n
                   }
-                  let rx = turned ? stick(turnNow / max(1, turnFull)) : 0
+                  retreatSide = nil
+                  // camera: the picture arrives a bit late, so full-speed turns overshoot - smooth and cap it
+                  var rx = turned ? stick(turnNow / max(1, turnFull)) : 0
+                  rx = max(-0.85, min(0.85, 0.5 * rxPrev + 0.5 * rx))
+                  if abs(rx) < 0.24 { rx = turned && abs(turnNow) >= 0.5 ? (rx >= 0 ? 0.24 : -0.24) : 0 }
+                  rxPrev = rx
                   turnNow = 0; turned = false
                   let line = String(format: "S %.3f %.3f %.3f %.3f", lx, ly, rx, 0.0)
                   let now = Date().timeIntervalSince1970
