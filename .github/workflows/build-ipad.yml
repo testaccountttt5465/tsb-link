@@ -1,0 +1,512 @@
+# TSB Link - iPad side (the brain). Builds an UNSIGNED IPA in the cloud - sideload it like
+# your other unsigned IPAs. Run it: Actions tab -> "Build TSB Link iPad app" -> Run workflow,
+# then download the "TSBLink-iPad-ipa" artifact (a zip with TSBLink-unsigned.ipa inside).
+name: Build TSB Link iPad app
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Write the app source
+        run: |
+          mkdir -p 'ipad'
+          cat > 'ipad/project.yml' <<'__TSBLINK_EOF__'
+          name: TSBLink
+          options:
+            bundleIdPrefix: com.egg
+            deploymentTarget:
+              iOS: "16.0"
+          packages:
+            onnxruntime:
+              url: https://github.com/microsoft/onnxruntime-swift-package-manager
+              exactVersion: 1.24.2
+          targets:
+            TSBLink:
+              type: application
+              platform: iOS
+              sources:
+                - path: Sources
+              dependencies:
+                - package: onnxruntime
+                  product: onnxruntime
+              settings:
+                PRODUCT_BUNDLE_IDENTIFIER: com.egg.tsblink
+                PRODUCT_NAME: TSBLink
+                SWIFT_VERSION: "5.0"
+                TARGETED_DEVICE_FAMILY: "1,2"
+                GENERATE_INFOPLIST_FILE: YES
+                INFOPLIST_FILE: Support/Info.plist
+                INFOPLIST_KEY_CFBundleDisplayName: "TSB Link"
+                INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                INFOPLIST_KEY_UIRequiresFullScreen: YES
+                INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+                INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+                CODE_SIGNING_ALLOWED: NO
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Support'
+          cat > 'ipad/Support/Info.plist' <<'__TSBLINK_EOF__'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>NSLocalNetworkUsageDescription</key>
+          	<string>TSB Link connects to the TSB Link app on your TV over your Wi-Fi.</string>
+          </dict>
+          </plist>
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/ContentView.swift' <<'__TSBLINK_EOF__'
+          import SwiftUI
+          import UIKit
+
+          final class Brain: ObservableObject {
+              @Published var dets: [Det] = []
+              @Published var detectMs = 0.0
+              @Published var info = "Loading detector..."
+              private var detector: Detector?
+              private var busy = false
+              private let q = DispatchQueue(label: "detect", qos: .userInitiated)
+
+              init() {
+                  q.async {
+                      do {
+                          let d = try Detector()
+                          self.detector = d
+                          DispatchQueue.main.async { self.info = d.usingCoreML ? "Detector ready (CoreML)" : "Detector ready (CPU)" }
+                      } catch {
+                          DispatchQueue.main.async { self.info = "Detector failed: \(error.localizedDescription)" }
+                      }
+                  }
+              }
+
+              /// Called for every frame from the TV; skips frames while the last one is still running.
+              func frame(_ img: CGImage) {
+                  if busy { return }
+                  busy = true
+                  q.async {
+                      defer { self.busy = false }
+                      guard let d = self.detector else { return }
+                      let t = Date()
+                      let r = (try? d.detect(img)) ?? []
+                      let ms = Date().timeIntervalSince(t) * 1000
+                      DispatchQueue.main.async { self.dets = r; self.detectMs = ms }
+                  }
+              }
+          }
+
+          struct ContentView: View {
+              @StateObject private var link = Link()
+              @StateObject private var brain = Brain()
+              @AppStorage("tvHost") private var host = "192.168.1.50"
+              @State private var showBoxes = true
+              @State private var control = true
+
+              var body: some View {
+                  VStack(spacing: 6) {
+                      HStack {
+                          TextField("TV IP", text: $host)
+                              .textFieldStyle(.roundedBorder)
+                              .keyboardType(.numbersAndPunctuation)
+                              .frame(maxWidth: 180)
+                          Button(link.connected ? "Disconnect" : "Connect") {
+                              if link.connected { link.disconnect() } else { link.connect(host.trimmingCharacters(in: .whitespaces)) }
+                          }
+                          .buttonStyle(.borderedProminent)
+                          Toggle("Boxes", isOn: $showBoxes).fixedSize()
+                          Toggle("Touch control", isOn: $control).fixedSize()
+                          Spacer()
+                      }
+                      HStack {
+                          Text(link.status).lineLimit(1)
+                          Spacer()
+                          Text(String(format: "stream %.0f fps   detect %.0f ms   ping %.0f ms   boxes %d",
+                                      link.streamFPS, brain.detectMs, link.pingMs, brain.dets.count))
+                              .monospacedDigit()
+                      }
+                      .font(.caption)
+                      Text(brain.info).font(.caption2).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+
+                      GeometryReader { geo in
+                          let fit = fitRect(geo.size, link.image?.size ?? CGSize(width: 16, height: 9))
+                          ZStack(alignment: .topLeading) {
+                              Color.black
+                              if let img = link.image {
+                                  Image(uiImage: img).resizable().frame(width: fit.width, height: fit.height).offset(x: fit.minX, y: fit.minY)
+                              } else {
+                                  Text("Connect to the TV to see its screen here").foregroundColor(.gray)
+                                      .frame(maxWidth: .infinity, maxHeight: .infinity)
+                              }
+                              if showBoxes {
+                                  ForEach(Array(brain.dets.enumerated()), id: \.offset) { _, d in
+                                      Rectangle()
+                                          .stroke(Color.red, lineWidth: 2)
+                                          .frame(width: (d.x2 - d.x1) * fit.width, height: (d.y2 - d.y1) * fit.height)
+                                          .offset(x: fit.minX + d.x1 * fit.width, y: fit.minY + d.y1 * fit.height)
+                                  }
+                              }
+                              if control && link.image != nil {
+                                  TouchPad(send: { link.send($0) })
+                                      .frame(width: fit.width, height: fit.height)
+                                      .offset(x: fit.minX, y: fit.minY)
+                              }
+                          }
+                      }
+                  }
+                  .padding(8)
+                  .onAppear { let b = brain; link.onFrame = { cg in b.frame(cg) } }
+              }
+
+              func fitRect(_ box: CGSize, _ img: CGSize) -> CGRect {
+                  let r = min(box.width / max(img.width, 1), box.height / max(img.height, 1))
+                  let w = img.width * r, h = img.height * r
+                  return CGRect(x: (box.width - w) / 2, y: (box.height - h) / 2, width: w, height: h)
+              }
+          }
+
+          /// Every finger on this view becomes a finger on the TV (same spot, 0..1 coordinates).
+          struct TouchPad: UIViewRepresentable {
+              let send: (String) -> Void
+              func makeUIView(context: Context) -> PadView {
+                  let v = PadView()
+                  v.send = send
+                  return v
+              }
+              func updateUIView(_ v: PadView, context: Context) { v.send = send }
+          }
+
+          final class PadView: UIView {
+              var send: ((String) -> Void)?
+              private var ids: [ObjectIdentifier: Int] = [:]
+              private var nextId = 1
+
+              override init(frame: CGRect) {
+                  super.init(frame: frame)
+                  isMultipleTouchEnabled = true
+                  backgroundColor = UIColor.clear
+              }
+              required init?(coder: NSCoder) { fatalError() }
+
+              private func norm(_ t: UITouch) -> String {
+                  let p = t.location(in: self)
+                  let x = min(max(p.x / max(bounds.width, 1), 0), 1), y = min(max(p.y / max(bounds.height, 1), 0), 1)
+                  return String(format: "%.4f %.4f", x, y)
+              }
+              override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+                  for t in touches {
+                      let id = nextId; nextId += 1
+                      ids[ObjectIdentifier(t)] = id
+                      send?("D \(id) \(norm(t))")
+                  }
+              }
+              override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+                  for t in touches { if let id = ids[ObjectIdentifier(t)] { send?("M \(id) \(norm(t))") } }
+              }
+              override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+                  for t in touches { if let id = ids.removeValue(forKey: ObjectIdentifier(t)) { send?("U \(id)") } }
+              }
+              override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { touchesEnded(touches, with: event) }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/Detector.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import CoreGraphics
+          import OnnxRuntimeBindings
+
+          struct Det {
+              var x1: CGFloat, y1: CGFloat, x2: CGFloat, y2: CGFloat   // 0..1 of the frame
+              var conf: Float
+          }
+
+          /// The same YOLO player detector the PC bot uses (rblx-yolo-orca, 1280x736 input),
+          /// run with ONNX Runtime (CoreML / Neural Engine when available).
+          final class Detector {
+              static let inW = 1280, inH = 736
+              let minConf: Float = 0.35
+              private let env: ORTEnv
+              private let session: ORTSession
+              private var rgba = [UInt8](repeating: 0, count: Detector.inW * Detector.inH * 4)
+              private var input = [Float](repeating: 0, count: 3 * Detector.inW * Detector.inH)
+              let usingCoreML: Bool
+
+              init() throws {
+                  guard let path = Bundle.main.path(forResource: "rblx-yolo-orca", ofType: "onnx") else {
+                      throw NSError(domain: "TSBLink", code: 1, userInfo: [NSLocalizedDescriptionKey: "model file missing from the app"])
+                  }
+                  env = try ORTEnv(loggingLevel: ORTLoggingLevel.warning)
+                  let opts = try ORTSessionOptions()
+                  var coreml = false
+                  do {
+                      try opts.appendCoreMLExecutionProvider(with: ORTCoreMLExecutionProviderOptions())
+                      coreml = true
+                  } catch { coreml = false }
+                  usingCoreML = coreml
+                  session = try ORTSession(env: env, modelPath: path, sessionOptions: opts)
+              }
+
+              func detect(_ img: CGImage) throws -> [Det] {
+                  let W = Detector.inW, H = Detector.inH
+                  let w0 = CGFloat(img.width), h0 = CGFloat(img.height)
+                  let r = min(CGFloat(W) / w0, CGFloat(H) / h0)
+                  let nw = (w0 * r).rounded(), nh = (h0 * r).rounded()
+                  let px = ((CGFloat(W) - nw) / 2).rounded(.down), py = ((CGFloat(H) - nh) / 2).rounded(.down)
+
+                  // letterbox into a gray 1280x736 RGBA buffer (row 0 = top)
+                  rgba.withUnsafeMutableBytes { raw in
+                      memset(raw.baseAddress!, 114, raw.count)
+                      let ctx = CGContext(data: raw.baseAddress, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+                      ctx.interpolationQuality = .low
+                      // CG's origin is bottom-left: flip y so the picture lands at row py from the top
+                      ctx.draw(img, in: CGRect(x: px, y: CGFloat(H) - py - nh, width: nw, height: nh))
+                  }
+                  // RGBA bytes -> planar RGB floats 0..1
+                  let plane = W * H
+                  rgba.withUnsafeBufferPointer { src in
+                      input.withUnsafeMutableBufferPointer { dst in
+                          let s = src.baseAddress!, d = dst.baseAddress!
+                          for i in 0..<plane {
+                              d[i] = Float(s[i * 4]) / 255
+                              d[plane + i] = Float(s[i * 4 + 1]) / 255
+                              d[2 * plane + i] = Float(s[i * 4 + 2]) / 255
+                          }
+                      }
+                  }
+                  let data = input.withUnsafeBufferPointer { NSMutableData(bytes: $0.baseAddress!, length: $0.count * 4) }
+                  let tensor = try ORTValue(tensorData: data, elementType: ORTTensorElementDataType.float,
+                                            shape: [1, 3, NSNumber(value: H), NSNumber(value: W)])
+                  let outs = try session.run(withInputs: ["images": tensor], outputNames: ["output0"], runOptions: nil)
+                  guard let out = outs["output0"] else { return [] }
+                  let od = try out.tensorData() as Data
+                  let n = od.count / 4 / 5                         // [1, 5, n]: cx cy w h conf
+                  var dets: [Det] = []
+                  od.withUnsafeBytes { raw in
+                      let f = raw.bindMemory(to: Float.self)
+                      for i in 0..<n {
+                          let c = f[4 * n + i]
+                          if c < minConf { continue }
+                          let cx = CGFloat(f[i]), cy = CGFloat(f[n + i]), bw = CGFloat(f[2 * n + i]), bh = CGFloat(f[3 * n + i])
+                          dets.append(Det(x1: (cx - bw / 2 - px) / r / w0, y1: (cy - bh / 2 - py) / r / h0,
+                                          x2: (cx + bw / 2 - px) / r / w0, y2: (cy + bh / 2 - py) / r / h0, conf: c))
+                      }
+                  }
+                  return Detector.nms(dets, 0.5)
+              }
+
+              static func nms(_ ds: [Det], _ thr: CGFloat) -> [Det] {
+                  var keep: [Det] = []
+                  for d in ds.sorted(by: { $0.conf > $1.conf }) {
+                      var ok = true
+                      for k in keep {
+                          let iw = max(0, min(d.x2, k.x2) - max(d.x1, k.x1)), ih = max(0, min(d.y2, k.y2) - max(d.y1, k.y1))
+                          let inter = iw * ih
+                          let uni = (d.x2 - d.x1) * (d.y2 - d.y1) + (k.x2 - k.x1) * (k.y2 - k.y1) - inter
+                          if uni > 0 && inter / uni > thr { ok = false; break }
+                      }
+                      if ok { keep.append(d) }
+                      if keep.count >= 50 { break }
+                  }
+                  return keep
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/Link.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import Network
+          import UIKit
+
+          /// TCP link to the TSB Link app on the TV (port 7777).
+          /// TV -> iPad:  'F' w h len <jpeg>   or   'P' <int64 echo>
+          /// iPad -> TV:  text lines: "D id x y", "M id x y", "U id", "T x y", "X", "P n"
+          final class Link: ObservableObject {
+              @Published var image: UIImage?
+              @Published var status = "Not connected"
+              @Published var connected = false
+              @Published var streamFPS = 0.0
+              @Published var pingMs = 0.0
+
+              var onFrame: ((CGImage) -> Void)?
+              private var conn: NWConnection?
+              private let q = DispatchQueue(label: "link")
+              private var frameTimes: [Date] = []
+              private var pingTimer: Timer?
+
+              func connect(_ host: String) {
+                  disconnect()
+                  let tcp = NWProtocolTCP.Options()
+                  tcp.noDelay = true
+                  let params = NWParameters(tls: nil, tcp: tcp)
+                  guard let port = NWEndpoint.Port(rawValue: 7777) else { return }
+                  let c = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+                  conn = c
+                  status = "Connecting to \(host)..."
+                  c.stateUpdateHandler = { [weak self] st in
+                      DispatchQueue.main.async {
+                          guard let self = self else { return }
+                          switch st {
+                          case .ready:
+                              self.connected = true
+                              self.status = "Connected to \(host)"
+                              self.startPings()
+                          case .failed(let e):
+                              self.connected = false
+                              self.status = "Failed: \(e.localizedDescription)"
+                          case .waiting(let e):
+                              self.status = "Waiting: \(e.localizedDescription) (same Wi-Fi? right IP? Local Network allowed?)"
+                          case .cancelled:
+                              self.connected = false
+                          default: break
+                          }
+                      }
+                  }
+                  c.start(queue: q)
+                  readType()
+              }
+
+              func disconnect() {
+                  pingTimer?.invalidate(); pingTimer = nil
+                  if let c = conn { send("X"); c.cancel() }
+                  conn = nil
+                  connected = false
+                  status = "Not connected"
+              }
+
+              func send(_ line: String) {
+                  guard let c = conn else { return }
+                  c.send(content: (line + "\n").data(using: .utf8), completion: .contentProcessed { _ in })
+              }
+
+              private func startPings() {
+                  pingTimer?.invalidate()
+                  pingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                      let now = Int64(Date().timeIntervalSince1970 * 1000)
+                      self?.send("P \(now)")
+                  }
+              }
+
+              // ---- receiving ----
+              private func read(_ n: Int, _ done: @escaping (Data) -> Void) {
+                  guard let c = conn else { return }
+                  c.receive(minimumIncompleteLength: n, maximumLength: n) { [weak self] data, _, complete, err in
+                      if let d = data, d.count == n {
+                          done(d)
+                      } else if err != nil || complete {
+                          DispatchQueue.main.async { self?.connected = false; self?.status = "Disconnected" }
+                      }
+                  }
+              }
+
+              private func int32(_ d: Data, _ o: Int) -> Int {
+                  let b = [UInt8](d)
+                  return Int(Int32(bitPattern: UInt32(b[o]) << 24 | UInt32(b[o + 1]) << 16 | UInt32(b[o + 2]) << 8 | UInt32(b[o + 3])))
+              }
+
+              private func readType() {
+                  read(1) { [weak self] d in
+                      guard let self = self else { return }
+                      let t = [UInt8](d)[0]
+                      if t == UInt8(ascii: "F") {
+                          self.read(12) { h in
+                              let len = self.int32(h, 8)
+                              if len <= 0 || len > 20_000_000 { DispatchQueue.main.async { self.disconnect() }; return }
+                              self.read(len) { jpg in
+                                  self.gotFrame(jpg)
+                                  self.readType()
+                              }
+                          }
+                      } else if t == UInt8(ascii: "P") {
+                          self.read(8) { p in
+                              var v: Int64 = 0
+                              for x in [UInt8](p) { v = (v << 8) | Int64(x) }
+                              let ms = Double(Int64(Date().timeIntervalSince1970 * 1000) - v)
+                              DispatchQueue.main.async { self.pingMs = ms }
+                              self.readType()
+                          }
+                      } else {
+                          DispatchQueue.main.async { self.disconnect(); self.status = "Bad data from TV" }
+                      }
+                  }
+              }
+
+              private func gotFrame(_ jpg: Data) {
+                  guard let img = UIImage(data: jpg), let cg = img.cgImage else { return }
+                  onFrame?(cg)
+                  let now = Date()
+                  DispatchQueue.main.async {
+                      self.image = img
+                      self.frameTimes.append(now)
+                      self.frameTimes = self.frameTimes.filter { now.timeIntervalSince($0) < 1.0 }
+                      self.streamFPS = Double(self.frameTimes.count)
+                  }
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/TSBLinkApp.swift' <<'__TSBLINK_EOF__'
+          import SwiftUI
+
+          @main
+          struct TSBLinkApp: App {
+              var body: some Scene {
+                  WindowGroup { ContentView() }
+              }
+          }
+          __TSBLINK_EOF__
+      - name: Make the detector model (same one the PC bot uses, 1280x736)
+        run: |
+          python -m pip install --quiet ultralytics onnx onnxslim onnxruntime
+          git clone --depth 1 https://github.com/rolpon-cpp/roblox-yolo-detector model-src
+          python - <<'PY'
+          from ultralytics import YOLO
+          import onnxruntime as ort, shutil, os
+          p = YOLO("model-src/models/rblx-yolo-orca.pt").export(format="onnx", imgsz=[736, 1280], opset=17, simplify=True)
+          s = ort.InferenceSession(p, providers=["CPUExecutionProvider"])
+          i, o = s.get_inputs()[0], s.get_outputs()[0]
+          print("input", i.name, i.shape, "output", o.name, o.shape)
+          assert i.name == "images" and list(i.shape) == [1, 3, 736, 1280], "unexpected input"
+          assert o.name == "output0" and list(o.shape)[:2] == [1, 5], "unexpected output"
+          os.makedirs("ipad/Sources/Resources", exist_ok=True)
+          shutil.copy(p, "ipad/Sources/Resources/rblx-yolo-orca.onnx")
+          print("model bytes", os.path.getsize(p))
+          PY
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          cd ipad && xcodegen generate
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          cd ipad
+          xcodebuild -project TSBLink.xcodeproj -scheme TSBLink -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee ../xcodebuild.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)" || true
+          test -d build/Build/Products/Release-iphoneos/TSBLink.app
+      - name: Package IPA
+        run: |
+          APP=ipad/build/Build/Products/Release-iphoneos/TSBLink.app
+          test -f "$APP/rblx-yolo-orca.onnx" || { echo "model not inside the app"; ls "$APP"; exit 1; }
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry TSBLink-unsigned.ipa Payload
+          ls -la TSBLink-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TSBLink-iPad-ipa
+          path: TSBLink-unsigned.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
