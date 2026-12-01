@@ -63,9 +63,18 @@ jobs:
               @Published var dets: [Det] = []
               @Published var detectMs = 0.0
               @Published var info = "Loading detector..."
+              @Published var botLine = ""
+              @Published var meBox: CGRect? = nil        // 0..1
+              @Published var targetBox: CGRect? = nil
               private var detector: Detector?
               private var busy = false
               private let q = DispatchQueue(label: "detect", qos: .userInitiated)
+
+              // fighting (only touched on q)
+              var input: TouchInput?
+              private var fight: FightBrain?
+              private var botOn = false
+              private var lastLine = 0.0
 
               init() {
                   q.async {
@@ -76,6 +85,27 @@ jobs:
                       } catch {
                           DispatchQueue.main.async { self.info = "Detector failed: \(error.localizedDescription)" }
                       }
+                  }
+              }
+
+              func setup(send: @escaping (String) -> Void) {
+                  q.async {
+                      let i = TouchInput(send: send)
+                      self.input = i
+                      self.fight = FightBrain(i)
+                  }
+              }
+
+              func setBot(_ on: Bool, layout: Layout) {
+                  let pts = layout.points, ts = layout.turnScale, sr = layout.stickReach
+                  q.async {
+                      self.input?.pts = pts
+                      self.input?.turnScale = ts
+                      self.input?.stickReach = sr
+                      if self.botOn && !on { self.input?.release(); self.fight?.reset() }
+                      if on && !self.botOn, let i = self.input { self.fight = FightBrain(i) }   // fresh start
+                      self.botOn = on
+                      if !on { DispatchQueue.main.async { self.botLine = ""; self.meBox = nil; self.targetBox = nil } }
                   }
               }
 
@@ -90,6 +120,22 @@ jobs:
                       let r = (try? d.detect(img)) ?? []
                       let ms = Date().timeIntervalSince(t) * 1000
                       DispatchQueue.main.async { self.dets = r; self.detectMs = ms }
+                      guard self.botOn, let fb = self.fight, let inp = self.input else { return }
+                      let W = Double(img.width), H = Double(img.height)
+                      let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
+                      fb.step(boxes, W, H, Date().timeIntervalSince1970)
+                      inp.frameDone()
+                      let acts = inp.acts.joined(separator: " "); inp.acts = []
+                      func rect(_ b: Box?) -> CGRect? { b.map { CGRect(x: $0.x1 / W, y: $0.y1 / H, width: $0.w / W, height: $0.h / H) } }
+                      let me = rect(fb.seenMe), tg = rect(fb.seenTarget)
+                      let line = "\(fb.state): \(fb.why)" + (acts.isEmpty ? "" : "   [\(acts)]")
+                      let now = Date().timeIntervalSince1970
+                      let show = now - self.lastLine > 0.25 || !acts.isEmpty
+                      if show { self.lastLine = now }
+                      DispatchQueue.main.async {
+                          self.meBox = me; self.targetBox = tg
+                          if show { self.botLine = line }
+                      }
                   }
               }
           }
@@ -97,9 +143,13 @@ jobs:
           struct ContentView: View {
               @StateObject private var link = Link()
               @StateObject private var brain = Brain()
+              @StateObject private var layout = Layout()
               @AppStorage("tvHost") private var host = "192.168.1.50"
               @State private var showBoxes = true
               @State private var control = true
+              @State private var bot = false
+              @State private var setupOn = false
+              @State private var setupIdx = 0
 
               var body: some View {
                   VStack(spacing: 6) {
@@ -107,13 +157,20 @@ jobs:
                           TextField("TV IP", text: $host)
                               .textFieldStyle(.roundedBorder)
                               .keyboardType(.numbersAndPunctuation)
-                              .frame(maxWidth: 180)
+                              .frame(maxWidth: 160)
                           Button(link.connected ? "Disconnect" : "Connect") {
-                              if link.connected { link.disconnect() } else { link.connect(host.trimmingCharacters(in: .whitespaces)) }
+                              if link.connected { bot = false; link.disconnect() } else { link.connect(host.trimmingCharacters(in: .whitespaces)) }
                           }
                           .buttonStyle(.borderedProminent)
                           Toggle("Boxes", isOn: $showBoxes).fixedSize()
-                          Toggle("Touch control", isOn: $control).fixedSize()
+                          Toggle("Touch", isOn: $control).fixedSize()
+                          Toggle("BOT", isOn: $bot).fixedSize().tint(.red)
+                              .disabled(!layout.missing.isEmpty || !link.connected)
+                          Button(setupOn ? "Done" : "Setup buttons") {
+                              setupOn.toggle()
+                              if setupOn { bot = false; setupIdx = 0 } else { layout.save() }
+                          }
+                          .buttonStyle(.bordered)
                           Spacer()
                       }
                       HStack {
@@ -124,6 +181,21 @@ jobs:
                               .monospacedDigit()
                       }
                       .font(.caption)
+                      if setupOn {
+                          setupBar
+                      } else if !layout.missing.isEmpty {
+                          Text("Before the bot can fight: tap the TV picture once so TSB shows its touch buttons, then press Setup buttons.")
+                              .font(.caption).foregroundColor(.orange).frame(maxWidth: .infinity, alignment: .leading)
+                      } else {
+                          HStack {
+                              Text("Turn speed").font(.caption)
+                              Slider(value: Binding(get: { log10(layout.turnScale) },
+                                                    set: { layout.turnScale = pow(10, $0); layout.save(); brain.setBot(bot, layout: layout) }),
+                                     in: -3.8 ... -2.4).frame(maxWidth: 220)
+                              Text(String(format: "%.5f", layout.turnScale)).font(.caption2).monospacedDigit()
+                              Text(brain.botLine).font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                      }
                       Text(brain.info).font(.caption2).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
 
                       GeometryReader { geo in
@@ -138,13 +210,33 @@ jobs:
                               }
                               if showBoxes {
                                   ForEach(Array(brain.dets.enumerated()), id: \.offset) { _, d in
-                                      Rectangle()
-                                          .stroke(Color.red, lineWidth: 2)
-                                          .frame(width: (d.x2 - d.x1) * fit.width, height: (d.y2 - d.y1) * fit.height)
-                                          .offset(x: fit.minX + d.x1 * fit.width, y: fit.minY + d.y1 * fit.height)
+                                      box(CGRect(x: d.x1, y: d.y1, width: d.x2 - d.x1, height: d.y2 - d.y1), fit, .red, 2)
+                                  }
+                                  if let m = brain.meBox { box(m, fit, .blue, 3) }
+                                  if let t = brain.targetBox { box(t, fit, .green, 3) }
+                              }
+                              if setupOn || bot {
+                                  ForEach(Layout.names, id: \.self) { n in
+                                      if let p = layout.points[n] {
+                                          Text(n).font(.caption2.bold()).padding(3)
+                                              .background(Circle().fill(Color.yellow.opacity(0.75)).frame(width: 34, height: 34))
+                                              .foregroundColor(.black)
+                                              .position(x: fit.minX + p.x * fit.width, y: fit.minY + p.y * fit.height)
+                                      }
                                   }
                               }
-                              if control && link.image != nil {
+                              if setupOn && link.image != nil {
+                                  Color.white.opacity(0.001)
+                                      .frame(width: fit.width, height: fit.height)
+                                      .offset(x: fit.minX, y: fit.minY)
+                                      .gesture(DragGesture(minimumDistance: 0).onEnded { v in
+                                          let n = Layout.names[setupIdx]
+                                          layout.points[n] = CGPoint(x: min(max(v.location.x / fit.width, 0), 1),
+                                                                     y: min(max(v.location.y / fit.height, 0), 1))
+                                          layout.save()
+                                          if setupIdx < Layout.names.count - 1 { setupIdx += 1 }
+                                      })
+                              } else if control && link.image != nil {
                                   TouchPad(send: { link.send($0) })
                                       .frame(width: fit.width, height: fit.height)
                                       .offset(x: fit.minX, y: fit.minY)
@@ -153,7 +245,33 @@ jobs:
                       }
                   }
                   .padding(8)
-                  .onAppear { let b = brain; link.onFrame = { cg in b.frame(cg) } }
+                  .onAppear {
+                      let b = brain
+                      link.onFrame = { cg in b.frame(cg) }
+                      let l = link
+                      brain.setup(send: { l.send($0) })
+                  }
+                  .onChange(of: bot) { on in brain.setBot(on, layout: layout) }
+              }
+
+              var setupBar: some View {
+                  let n = Layout.names[setupIdx]
+                  return HStack {
+                      Button("<") { if setupIdx > 0 { setupIdx -= 1 } }.buttonStyle(.bordered)
+                      Text("Tap on the picture: \(n)").bold()
+                      Text("- \(Layout.help[n] ?? "")").font(.caption)
+                      Button(">") { if setupIdx < Layout.names.count - 1 { setupIdx += 1 } }.buttonStyle(.bordered)
+                      Spacer()
+                      Text("Joystick push").font(.caption)
+                      Slider(value: $layout.stickReach, in: 0.03 ... 0.2).frame(maxWidth: 120)
+                  }
+              }
+
+              func box(_ r: CGRect, _ fit: CGRect, _ c: Color, _ w: CGFloat) -> some View {
+                  Rectangle()
+                      .stroke(c, lineWidth: w)
+                      .frame(width: r.width * fit.width, height: r.height * fit.height)
+                      .offset(x: fit.minX + r.minX * fit.width, y: fit.minY + r.minY * fit.height)
               }
 
               func fitRect(_ box: CGSize, _ img: CGSize) -> CGRect {
@@ -283,6 +401,621 @@ jobs:
                       if keep.count >= 50 { break }
                   }
                   return keep
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/FightBrain.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import CoreGraphics
+
+          /// What the brain can press. Same idea as the PC bot (W, mouse, clicks, keys) - TouchInput turns it into fingers.
+          protocol BotInput: AnyObject {
+              func walk(_ on: Bool)
+              func turn(_ counts: Double)          // PC mouse counts (+ = right)
+              func click()
+              func key(_ k: String)                // "1" "2" "3" "4" "q"
+              func hold(_ k: String, _ on: Bool)   // "f" = block
+              func release()
+          }
+
+          final class Box {
+              let x1: Double, y1: Double, x2: Double, y2: Double, conf: Double
+              init(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, _ conf: Double) {
+                  self.x1 = x1; self.y1 = y1; self.x2 = x2; self.y2 = y2; self.conf = conf
+              }
+              var cx: Double { (x1 + x2) / 2 }
+              var cy: Double { (y1 + y2) / 2 }
+              var h: Double { y2 - y1 }
+              var w: Double { x2 - x1 }
+          }
+
+          /// Settings (same values as the PC bot, tsb_bot.py)
+          enum Cfg {
+              static let M1_EVERY = 0.35
+              static let M1S_BEFORE_MOVE = 3
+              static let MOVES: [(String, Double)] = [("1", 17.0), ("2", 20.0), ("3", 15.0)]
+              static let MOVE_PAUSE = 1.0
+              static let REACH_SIZE = 0.65, REACH_SIDE = 1.0, REACH_FRONT = 0.6, REACH_BACK = 0.6, REACH_HOLD = 0.4
+              static let STAY_SIZE = 0.55, STAY_SIDE = 1.25, STAY_FRONT = 0.85, STAY_BACK = 0.8
+              static let CREEP_VX = 0.05
+              static let COUNTER_KEY = "4", COUNTER_CD = 15.0
+              static let HIT_DROP = 0.03, HIT_WINDOW = 0.5
+              static let COUNTER_ON = true
+              static let SPAM_TIME = 1.5, SPAM_EVERY = 0.15
+              static let BLOCK_ON = true
+              static let BLOCK_KEY = "f"
+              static let BLOCK_TIME = 0.4, BLOCK_MAX = 1.2, BLOCK_GAP = 1.0
+              static let RUSH_GROW = 1.3, RUSH_DT = 0.25
+              static let BESIDE_SIDE = 0.35, BESIDE_GAIN = 1.0
+              static let ENEMY_DOWN_ON = true
+              static let STOMP_KEY = "3"
+              static let ENEMY_FLAT = 1.6, ENEMY_DOWN_MIN = 0.2, ENEMY_DOWN_MAX = 4.0
+              static let DASH_ON = false
+              static let DASH_CD = 2.5, DASH_MIN = 0.30, DASH_MAX = 0.60
+              static let CHASE_DASH = true, CHASE_TIME = 0.4
+              static let TURN_GAIN = 0.15, TURN_MAX = 60.0, TURN_MAX_CLOSE = 60.0
+              static let BEHIND_TURN = 40.0
+              static let FOLLOW_MAX = 20.0
+              static let PX_PER_COUNT = 2.4
+              static let SEEK_SPEED = 600.0
+              static let BESIDE_WAIT = 0.5
+              static let DOWN_MAX = 3.0
+              static let WALK_MAX_ANGLE = 0.20
+              static let KEEP_SWINGING = 2.0
+              static let MIN_CONF = 0.35
+              static let SELF_SPOT = (0.49, 0.56)
+          }
+
+          private func hypot2(_ a: Double, _ b: Double) -> Double { (a * a + b * b).squareRoot() }
+          private func median(_ v: [Double]) -> Double {
+              let s = v.sorted(); let n = s.count
+              if n == 0 { return 0 }
+              return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2
+          }
+
+          /// Port of the PC bot's Brain (tsb_bot.py). Decides what to press from the boxes of one frame.
+          final class FightBrain {
+              let inp: BotInput
+              var spot = [Cfg.SELF_SPOT.0, Cfg.SELF_SPOT.1]
+              var myH: Double? = nil, myW: Double? = nil
+              var feetY: Double? = nil
+              var lastMe: (Double, Double)? = nil
+              var target: (Double, Double, Double)? = nil      // x, y, h px
+              var targetSeen = 0.0
+              var vx = 0.0
+              var inReachAt = -1e9
+              var lastSeenClose = false
+              var lastM1 = 0.0
+              var m1s = 0
+              var ready: [String: Double] = [:]
+              var pressed: [String: Double] = [:]
+              var readerOk = false
+              var counterReady = 0.0
+              var dashReady = 0.0
+              var chaseSince: Double? = nil
+              var chaseLast = -1e9
+              var busyUntil = 0.0
+              var blockUntil = 0.0
+              var blockStart = -1e9
+              var blockWhy = ""
+              var eFlatSince: Double? = nil
+              var eFlatSeen = -1e9
+              var eDownWas = false
+              var eDownSince = -1e9
+              var walkedAt = -1e9
+              var blockOk = 0.0
+              var downUntil = -1e9
+              var thHist: [(Double, Double)] = []
+              var spamStart: Double? = nil
+              var lastSpam = 0.0
+              var lastHit = -1e9
+              var hpHist: [(Double, Double)] = []
+              var seekDir = 1.0
+              var state = "SEEK"
+              var why = ""
+              var dt = 0.033
+              var last: Double? = nil
+              var walking = false
+              var blocking = false
+              var flatSince: Double? = nil
+              var behindSide = 1.0
+              var first: [[Double]] = []
+              var zbuf: [[Double]] = []
+              var zoomed = 0
+              var flung: [Box] = []
+              var meBox: Box? = nil
+              // for drawing
+              var seenMe: Box? = nil
+              var seenTarget: Box? = nil
+
+              init(_ inp: BotInput) {
+                  self.inp = inp
+                  for (k, _) in Cfg.MOVES { ready[k] = 0 }
+              }
+
+              func reset() {
+                  target = nil
+                  state = "SEEK"
+                  walkTo(false)
+                  blockSet(false)
+              }
+
+              // ---- who is who ----
+              func split(_ boxes: [Box], _ W: Double, _ H: Double) -> (Box?, [Box]) {
+                  let sx = spot[0] * W, sy = spot[1] * H
+                  let unit = (myH ?? 0.15) * H
+                  let fy: Double? = feetY.map { $0 * H }
+                  func off(_ b: Box) -> Double {
+                      if let fy = fy { return hypot2(b.cx - sx, b.y2 - fy) / unit }
+                      return hypot2(b.cx - sx, b.cy - sy) / unit
+                  }
+                  let near = boxes.filter { off($0) < (myH != nil ? 0.9 : 1.2) }
+                  var me: Box? = nil
+                  if !near.isEmpty {
+                      func score(_ b: Box) -> Double {
+                          var s = -off(b)
+                          if let mh = myH { s -= abs(b.h / H - mh) / mh }
+                          if let lm = lastMe { s -= 0.7 * hypot2(b.cx - lm.0, b.cy - lm.1) / unit }
+                          return s
+                      }
+                      me = near.max(by: { score($0) < score($1) })
+                  }
+                  lastMe = me.map { ($0.cx, $0.cy) }
+                  meBox = me
+
+                  func knockedDown(_ b: Box) -> Bool {
+                      guard let t = target else { return false }
+                      return hypot2(b.cx - t.0, b.cy - t.1) < 2.0 * t.2 && b.w <= 4.0 * b.h
+                  }
+                  var others = boxes.filter { $0 !== me && ($0.w <= 1.6 * $0.h || knockedDown($0)) }
+                  flung = boxes.filter { b in b !== me && !others.contains(where: { $0 === b })
+                      && b.conf >= 0.85 && b.w <= 3.0 * b.h && b.h >= 0.25 * unit }
+                  func display(_ b: Box) -> Bool {          // leaderboard avatars in a row
+                      if b.h >= 0.6 * unit { return false }
+                      return others.filter { o in o !== b && 0.6 < o.h / b.h && o.h / b.h < 1.6
+                          && abs(o.cx - b.cx) < 3 * b.h && abs(o.cy - b.cy) < 1.5 * b.h }.count >= 2
+                  }
+                  others = others.filter { !display($0) }
+                  if let m = me { learnMe(m, others, W, H) }
+                  return (me, others)
+              }
+
+              func learnMe(_ me: Box, _ others: [Box], _ W: Double, _ H: Double) {
+                  let alone = !others.contains { abs($0.cx - me.cx) < 1.5 * me.h && abs($0.cy - me.cy) < 1.5 * me.h }
+                  zoomCheck(me, others, W, H)
+                  if !alone || me.conf < 0.6 || me.w > 1.0 * me.h { return }
+                  guard let mh = myH, let mw = myW, let fy = feetY else {
+                      first.append([me.cx / W, me.y2 / H, me.w / W, me.h / H, me.cy / H])
+                      if first.count >= 8 { setSelf(first) }
+                      return
+                  }
+                  if abs(me.h / H - mh) > 0.2 * mh { return }
+                  if abs(me.cx / W - spot[0]) * W > 0.4 * me.h || abs(me.y2 / H - fy) * H > 0.4 * me.h { return }
+                  let k = 0.02
+                  myH = mh + k * (me.h / H - mh)
+                  myW = mw + k * (me.w / W - mw)
+                  spot[0] += k * (me.cx / W - spot[0])
+                  spot[1] += k * (me.cy / H - spot[1])
+                  feetY = fy + k * (me.y2 / H - fy)
+              }
+
+              private func setSelf(_ rows: [[Double]]) {
+                  let cx = median(rows.map { $0[0] }), fy = median(rows.map { $0[1] })
+                  let mw = median(rows.map { $0[2] }), mh = median(rows.map { $0[3] }), cy = median(rows.map { $0[4] })
+                  spot = [cx, cy]; feetY = fy; myW = mw; myH = mh
+              }
+
+              func zoomCheck(_ me: Box, _ others: [Box], _ W: Double, _ H: Double) {
+                  guard let mh0 = myH, let mw0 = myW else { return }
+                  let touching = others.contains { $0.x1 < me.x2 && me.x1 < $0.x2 && $0.y1 < me.y2 && me.y1 < $0.y2 }
+                  let shapeOk = abs((me.w / me.h) / ((mw0 * W) / (mh0 * H)) - 1) < 0.2
+                  if touching || !shapeOk || me.conf < 0.6 { return }
+                  zbuf = Array((zbuf + [[me.cx / W, me.y2 / H, me.w / W, me.h / H, me.cy / H]]).suffix(30))
+                  if zbuf.count < 25 { return }
+                  let hs = zbuf.map { $0[3] }.sorted()
+                  let mh = hs[hs.count / 2]
+                  let steady = hs[Int(Double(hs.count) * 0.15)] > 0.88 * mh && hs[Int(Double(hs.count) * 0.85)] < 1.12 * mh
+                  if steady && abs(mh - mh0) > 0.2 * mh0 {
+                      setSelf(zbuf)
+                      zbuf = []
+                      zoomed += 1
+                  }
+              }
+
+              func pick(_ others: [Box], _ W: Double, _ H: Double, _ now: Double) -> Box? {
+                  let t = pickInner(others, W, H, now)
+                  guard !others.isEmpty, let mh = myH, let fyN = feetY else { return t }
+                  let unit = mh * H
+                  let sx = spot[0] * W, fy = fyN * H
+                  let me = meBox
+                  func mostlyMe(_ b: Box) -> Bool {
+                      guard let me = me else { return false }
+                      let iw = max(0, min(b.x2, me.x2) - max(b.x1, me.x1))
+                      let ih = max(0, min(b.y2, me.y2) - max(b.y1, me.y1))
+                      return iw * ih > 0.5 * min(b.w * b.h, me.w * me.h)
+                  }
+                  let close = others.filter { $0.h >= 0.7 * unit && $0.w <= 1.6 * $0.h && !mostlyMe($0)
+                      && abs($0.cx - sx) < 2.0 * unit && abs($0.y2 - fy) < 0.8 * unit }
+                  if !close.isEmpty && (t == nil || t!.h < 0.5 * unit) {
+                      return close.max(by: { $0.h < $1.h })
+                  }
+                  return t
+              }
+
+              func pickInner(_ others: [Box], _ W: Double, _ H: Double, _ now: Double) -> Box? {
+                  let recent = target != nil && now - targetSeen < 1.5
+                  if others.isEmpty {
+                      if recent, !flung.isEmpty, let t = target {
+                          return flung.min(by: { hypot2($0.cx - t.0, $0.cy - t.1) < hypot2($1.cx - t.0, $1.cy - t.1) })
+                      }
+                      return nil
+                  }
+                  if recent, let t = target {
+                      let near = others.filter { hypot2($0.cx - t.0, $0.cy - t.1) < max(0.15 * W, 1.5 * t.2) }
+                      if !near.isEmpty {
+                          return near.min(by: { hypot2($0.cx - t.0, $0.cy - t.1) < hypot2($1.cx - t.0, $1.cy - t.1) })
+                      }
+                      let real = others.filter { $0.h >= 0.035 * H }
+                      if real.count == 1 { return real[0] }
+                      if now - targetSeen < 0.6 { return nil }
+                  }
+                  let best = others.max(by: { $0.h < $1.h })!
+                  return best.h >= 0.035 * H ? best : nil
+              }
+
+              // ---- health (not read on the TV yet: hp stays full) ----
+              func health(_ hp: Double?, _ now: Double) {
+                  var v = hp
+                  if v == nil {
+                      if hpHist.isEmpty || now - hpHist.last!.0 > 1.5 { v = 1.0 } else { return }
+                  }
+                  hpHist = hpHist.filter { now - $0.0 <= 2.0 } + [(now, v!)]
+                  let cur = hpHist.last!.1
+                  if hpHist.contains(where: { now - $0.0 <= Cfg.HIT_WINDOW && Cfg.HIT_DROP <= $0.1 - cur && $0.1 - cur <= 0.4 }) {
+                      lastHit = now
+                  }
+              }
+
+              func moveReady(_ k: String, _ now: Double) -> Bool { now >= (ready[k] ?? 0) }
+
+              func pressMove(_ k: String, _ cd: Double, _ now: Double) {
+                  inp.key(k)
+                  pressed[k] = now
+                  ready[k] = now + cd
+              }
+
+              // ---- one frame ----
+              func step(_ boxesIn: [Box], _ W: Double, _ H: Double, _ now: Double, hp: Double? = nil) {
+                  dt = min(0.1, now - (last ?? (now - 0.033)))
+                  last = now
+                  health(hp, now)
+                  if walking { walkedAt = now }
+                  let boxes = boxesIn.filter { $0.conf >= Cfg.MIN_CONF && $0.h >= 0.03 * H }
+                  let (me, others) = split(boxes, W, H)
+                  let t = pick(others, W, H, now)
+                  let unit = me?.h ?? ((myH ?? 0.15) * H)
+                  let mx = me?.cx ?? spot[0] * W
+                  let my = me?.cy ?? spot[1] * H
+                  let feet = me?.y2 ?? (my + unit / 2)
+                  seenMe = me; seenTarget = t
+                  why = ""
+                  let hit = now - lastHit < 0.3
+
+                  if let t = t {
+                      if let tg = target, now - targetSeen < 0.3 {
+                          let v = (t.cx - tg.0) / max(0.016, now - targetSeen)
+                          vx += 0.3 * (max(-3 * W, min(3 * W, v)) - vx)
+                      } else {
+                          vx = 0
+                      }
+                      target = (t.cx, t.cy, t.h); targetSeen = now
+                      seekDir = t.cx >= W / 2 ? 1 : -1
+                  }
+
+                  let closeEnemy = (t != nil && t!.h >= 0.5 * unit) || (t == nil && lastSeenClose && now - targetSeen < 1.5)
+
+                  // getting combo'd: tap the counter
+                  if Cfg.COUNTER_ON && hit && closeEnemy && now >= counterReady && now - lastSpam >= Cfg.SPAM_EVERY {
+                      inp.key(Cfg.COUNTER_KEY)
+                      lastSpam = now
+                      if spamStart == nil { spamStart = now }
+                  }
+                  if let ss = spamStart, now - ss > Cfg.SPAM_TIME {
+                      counterReady = now + Cfg.COUNTER_CD
+                      spamStart = nil
+                  }
+
+                  if isFlat(me) { if flatSince == nil { flatSince = now } } else { flatSince = nil }
+                  if isDown(me) {
+                      downUntil = now
+                      blockSet(false)
+                      state = "DOWN"
+                      why = "I'm knocked down - waiting to get up"
+                      walkTo(false)
+                      if let t = t { aim(t.cx - mx, W, gain: 0.5) }
+                      return
+                  }
+
+                  // block
+                  if let t = t { thHist = thHist.filter { now - $0.0 <= Cfg.RUSH_DT } + [(now, t.h)] } else { thHist = [] }
+                  if Cfg.BLOCK_ON && now < blockUntil && hit && closeEnemy && now - blockStart < Cfg.BLOCK_MAX {
+                      blockUntil = max(blockUntil, now + 0.2)
+                      blockOk = blockUntil + Cfg.BLOCK_GAP
+                  }
+                  if Cfg.BLOCK_ON && now < blockUntil {
+                      state = "BLOCK"
+                      why = blockWhy
+                      walkTo(false)
+                      if let t = t { aim(t.cx - mx, W, gain: 0.5, follow: follow(W)) }
+                      return
+                  }
+                  blockSet(false)
+                  if Cfg.BLOCK_ON && now >= blockOk && now >= busyUntil && closeEnemy {
+                      var w: String? = nil
+                      if hit && (now < counterReady || !Cfg.COUNTER_ON) {
+                          w = "getting hit, counter not ready - BLOCK"
+                      } else if now - downUntil < 0.3 {
+                          w = "just got up with the enemy next to me - BLOCK"
+                      } else if let t = t, thHist.count >= 3, t.h >= 0.6 * unit, t.h >= Cfg.RUSH_GROW * thHist[0].1,
+                                now - inReachAt > 0.4, now - walkedAt > Cfg.RUSH_DT {
+                          w = "enemy rushing at me - BLOCK"
+                      }
+                      if let w = w {
+                          startBlock(w, now)
+                          return
+                      }
+                  }
+
+                  // enemy ragdolled
+                  let eDown = enemyDown(t, me, W, H, now) && !isFlat(me) && now - downUntil > 1.0
+                  if eDown && !eDownWas { eDownSince = now }
+                  if eDownWas && !eDown && t != nil && Cfg.BLOCK_ON && closeEnemy && now - eDownSince >= 0.5 && now >= busyUntil {
+                      eDownWas = false
+                      startBlock("enemy just got up - BLOCK", now)
+                      return
+                  }
+                  eDownWas = eDown
+                  if eDown && now >= busyUntil, let t = t {
+                      let dfeet = t.y2 - feet
+                      let size = t.w / unit
+                      let dmid = t.cy - feet
+                      let near = size >= 0.6 && abs(t.cx - mx) <= 1.0 * unit && -1.2 * unit <= dmid && dmid <= 0.9 * unit
+                      state = "ENEMY DOWN"
+                      aim(t.cx - mx, W, gain: 0.5)
+                      if near && moveReady(Cfg.STOMP_KEY, now) {
+                          walkTo(false)
+                          pressMove(Cfg.STOMP_KEY, 15.0, now)
+                          busyUntil = now + Cfg.MOVE_PAUSE
+                          m1s = 0
+                          why = "enemy ragdolled next to me - STOMP"
+                          return
+                      }
+                      let far = size < 0.5 || dfeet < -1.2 * unit
+                      walkTo(far && abs(t.cx - W / 2) < Cfg.WALK_MAX_ANGLE * W)
+                      why = far ? "enemy ragdolled - walking over (no punching it)" : "enemy ragdolled - waiting next to it, ready to block"
+                      return
+                  }
+
+                  if now < busyUntil {
+                      walkTo(false)
+                      state = "MOVE"
+                      why = "move animation playing - waiting"
+                      return
+                  }
+
+                  var reach = false
+                  var creep = false
+                  if let t = t {
+                      let dx = t.cx - mx, dfeet = t.y2 - feet
+                      let lim = now - inReachAt < Cfg.REACH_HOLD
+                          ? (Cfg.STAY_SIZE, Cfg.STAY_SIDE, Cfg.STAY_FRONT, Cfg.STAY_BACK)
+                          : (Cfg.REACH_SIZE, Cfg.REACH_SIDE, Cfg.REACH_FRONT, Cfg.REACH_BACK)
+                      reach = t.h >= lim.0 * unit && abs(dx) <= lim.1 * unit && -lim.2 * unit <= dfeet && dfeet <= lim.3 * unit
+                      creep = reach && abs(dx) <= 0.6 * unit && abs(vx) < Cfg.CREEP_VX * W
+                          && (dfeet < -Cfg.REACH_FRONT * unit || t.h < Cfg.REACH_SIZE * unit)
+                      if merged(me, W, H), let me = me, t.x1 < me.x2, me.x1 < t.x2, t.y1 < me.y2, me.y1 < t.y2 {
+                          reach = true; creep = false
+                      }
+                      lastSeenClose = reach
+                      why = String(format: "enemy size %.2fx mine, side %.2f, front %.2f -> %@",
+                                   t.h / unit, abs(dx) / unit, -dfeet / unit, reach ? "IN REACH" : "too far")
+                  } else if merged(me, W, H) && (now - inReachAt < 3.0 || (target != nil && now - targetSeen < 1.5
+                              && abs(target!.0 - mx) < 1.5 * unit)) {
+                      reach = true
+                      why = "enemy merged into my box (right in front of me) - swinging"
+                  }
+                  if reach { inReachAt = now }
+
+                  // attack
+                  if reach || (t == nil && lastSeenClose && now - inReachAt < Cfg.KEEP_SWINGING) {
+                      state = "ATTACK"
+                      if !reach { why = "lost sight right in front of me - still swinging" }
+                      if creep { why += " | stepping in" }
+                      walkTo(creep)
+                      if let t = t {
+                          let beside = abs(t.cx - mx) > Cfg.BESIDE_SIDE * unit && t.y2 - feet > -0.2 * unit
+                          aim(t.cx - mx, W, gain: beside ? Cfg.BESIDE_GAIN : 0.5, follow: follow(W))
+                          if beside { why += " | it's beside me - turning to face it" }
+                      }
+                      if m1s >= Cfg.M1S_BEFORE_MOVE {
+                          for (k, cd) in Cfg.MOVES {
+                              if Cfg.ENEMY_DOWN_ON && k == Cfg.STOMP_KEY { continue }
+                              if moveReady(k, now) {
+                                  pressMove(k, cd, now)
+                                  busyUntil = now + Cfg.MOVE_PAUSE
+                                  m1s = 0
+                                  return
+                              }
+                          }
+                      }
+                      if now - lastM1 >= Cfg.M1_EVERY { m1(now) }
+                      return
+                  }
+
+                  // behind me
+                  let meSolid: Bool = {
+                      guard let me = me, let mh = myH, let fy = feetY else { return false }
+                      return abs(me.h / H - mh) < 0.2 * mh && abs(me.y2 / H - fy) * H < 0.3 * me.h
+                  }()
+                  if meSolid, let t = t, t.y2 - feet > 0.6 * unit, t.h >= 0.9 * unit, abs(t.cx - mx) < 2.0 * unit {
+                      state = "BEHIND"
+                      why += " | enemy behind me - turning toward it"
+                      walkTo(false)
+                      var side: Double = t.cx >= mx ? 1 : -1
+                      if abs(t.cx - mx) < 0.15 * unit { side = behindSide }
+                      behindSide = side
+                      inp.turn(side * Cfg.BEHIND_TURN)
+                      turned(side * Cfg.BEHIND_TURN, W)
+                      return
+                  }
+
+                  // go to it
+                  if let t = t {
+                      state = "APPROACH"
+                      let near = min(1.0, t.h / max(1.0, unit))
+                      let aimX = (1 - near) * (W / 2) + near * mx
+                      let err = t.cx - aimX
+                      aim(err, W, follow: follow(W), cap: t.h >= 0.6 * unit ? Cfg.TURN_MAX_CLOSE : Cfg.TURN_MAX)
+                      let facing = abs(err) < Cfg.WALK_MAX_ANGLE * W
+                      let level = t.y2 - feet > 0.6 * unit
+                      if level { why += " | it's beside/behind me - turning, not walking" }
+                      walkTo(facing && !level)
+                      let ahead = facing && abs(t.cx - mx) < 0.5 * unit && t.y2 < feet - 0.8 * unit
+                          && Cfg.DASH_MIN <= t.h / unit && t.h / unit <= Cfg.DASH_MAX
+                      if !ahead || now - chaseLast > 0.2 { chaseSince = nil }
+                      if ahead {
+                          chaseLast = now
+                          if chaseSince == nil { chaseSince = now }
+                      }
+                      if Cfg.CHASE_DASH && ahead, let cs = chaseSince, now - cs >= Cfg.CHASE_TIME, now >= dashReady, abs(vx) < 0.3 * W {
+                          inp.key("q")
+                          dashReady = now + Cfg.DASH_CD
+                          chaseSince = nil
+                          why += " | it's running - DASH after it"
+                          return
+                      }
+                      return
+                  }
+
+                  // lost it / look for it
+                  if let tg = target, now - targetSeen < 1.5 {
+                      state = "LOST"
+                      let (tx, _, th) = tg
+                      if abs(tx - mx) < 1.5 * unit && th > 0.55 * unit && !(abs(tx - mx) < 0.6 * unit || merged(me, W, H)) {
+                          walkTo(false)
+                          if now - targetSeen < Cfg.BESIDE_WAIT && th < 1.8 * unit {
+                              why = "enemy vanished right beside me - waiting for it to show up"
+                          } else {
+                              seekDir = tx >= mx ? 1 : -1
+                              why = "it went past me - turning that way"
+                              inp.turn(seekDir * Cfg.SEEK_SPEED * dt)
+                          }
+                          return
+                      }
+                      if abs(tx - mx) < 0.6 * unit && th > 0.55 * unit {
+                          walkTo(false)
+                          state = "ATTACK"
+                          why = "enemy merged into my box - swinging"
+                          if now - lastM1 >= Cfg.M1_EVERY { m1(now) }
+                          return
+                      }
+                      if abs(tx - W / 2) > 0.05 * W { aim(tx - W / 2, W, gain: 0.6) }
+                      if abs(tx - W / 2) < Cfg.WALK_MAX_ANGLE * W && !lastSeenClose && th < 0.55 * unit {
+                          why = "lost sight of it ahead - walking to where it was"
+                          walkTo(true)
+                      } else {
+                          walkTo(false)
+                          why = "enemy just vanished - turning to where it was"
+                      }
+                      return
+                  }
+                  walkTo(false)
+                  state = "SEEK"
+                  why = "no enemy on screen - turning to look for one"
+                  inp.turn(seekDir * Cfg.SEEK_SPEED * dt)
+              }
+
+              private func startBlock(_ w: String, _ now: Double) {
+                  blockWhy = w
+                  blockStart = now
+                  blockUntil = now + Cfg.BLOCK_TIME
+                  blockOk = blockUntil + Cfg.BLOCK_GAP
+                  walkTo(false)
+                  blockSet(true)
+                  state = "BLOCK"
+                  why = w
+              }
+
+              func turned(_ counts: Double, _ W: Double) {
+                  if let t = target { target = (t.0 - counts * Cfg.PX_PER_COUNT * W / 1920.0, t.1, t.2) }
+              }
+
+              func enemyDown(_ t: Box?, _ me: Box?, _ W: Double, _ H: Double, _ now: Double) -> Bool {
+                  if !Cfg.ENEMY_DOWN_ON { return false }
+                  if let t = t {
+                      let pad = 0.15 * (me?.h ?? 0)
+                      var overl = false
+                      var atFeet = false
+                      if let me = me {
+                          overl = t.x1 < me.x2 + pad && me.x1 - pad < t.x2 && t.y1 < me.y2 + pad && me.y1 - 2 * pad < t.y2
+                          atFeet = t.h < 0.85 * me.h && t.y1 > me.cy && t.y2 > me.y2 && t.y1 < me.y2 + 0.15 * me.h
+                              && t.w >= 0.8 * t.h && abs(t.cx - me.cx) < 1.0 * me.h && t.y2 < 0.98 * H
+                      }
+                      if atFeet || (t.w > Cfg.ENEMY_FLAT * t.h && !overl) || t.w > 2.0 * t.h {
+                          if eFlatSince == nil { eFlatSince = now }
+                          eFlatSeen = now
+                      } else if !overl || (me != nil && t.y1 < me!.cy) {
+                          eFlatSince = nil
+                      }
+                  }
+                  guard let fs = eFlatSince, now - eFlatSeen <= 0.5 else { eFlatSince = nil; return false }
+                  if t == nil { return false }
+                  return Cfg.ENEMY_DOWN_MAX >= now - fs && now - fs >= Cfg.ENEMY_DOWN_MIN
+              }
+
+              func walkTo(_ on: Bool) {
+                  walking = on
+                  inp.walk(on)
+              }
+
+              func blockSet(_ on: Bool) {
+                  if on != blocking {
+                      inp.hold(Cfg.BLOCK_KEY, on)
+                      blocking = on
+                  }
+              }
+
+              func m1(_ now: Double) {
+                  if now - lastM1 > 1.5 { m1s = 0 }
+                  inp.click()
+                  lastM1 = now
+                  m1s += 1
+              }
+
+              func isFlat(_ me: Box?) -> Bool { me != nil && me!.w > 1.15 * me!.h }
+
+              func isDown(_ me: Box?) -> Bool {
+                  guard isFlat(me), let fs = flatSince, let l = last else { return false }
+                  return Cfg.DOWN_MAX >= l - fs && l - fs >= 0.15
+              }
+
+              func merged(_ me: Box?, _ W: Double, _ H: Double) -> Bool {
+                  guard let me = me, let mw = myW, let mh = myH, !isDown(me) else { return false }
+                  return me.w > 1.4 * mw * W || me.h > 1.3 * mh * H
+              }
+
+              func follow(_ W: Double) -> Double {
+                  let c = vx * dt / (Cfg.PX_PER_COUNT * W / 1920.0)
+                  return max(-Cfg.FOLLOW_MAX, min(Cfg.FOLLOW_MAX, c))
+              }
+
+              func aim(_ errPx: Double, _ W: Double, gain: Double = 1.0, follow: Double = 0.0, cap: Double? = nil) {
+                  if abs(errPx) < 0.01 * W && abs(follow) < 1 { return }
+                  let cp = cap ?? Cfg.TURN_MAX
+                  let c = max(-cp, min(cp, errPx * Cfg.TURN_GAIN * gain * (1920.0 / W) + follow))
+                  inp.turn(c)
+                  turned(c, W)
               }
           }
           __TSBLINK_EOF__
@@ -426,6 +1159,138 @@ jobs:
           struct TSBLinkApp: App {
               var body: some Scene {
                   WindowGroup { ContentView() }
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/TouchInput.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import CoreGraphics
+
+          /// Where TSB's touch buttons are on the TV screen (0..1). Set once with "Setup buttons".
+          final class Layout: ObservableObject {
+              static let names = ["Joystick", "Camera", "M1", "1", "2", "3", "4", "Block", "Dash"]
+              static let help = [
+                  "Joystick": "where you'd put your thumb to walk (bottom left)",
+                  "Camera": "an EMPTY spot on the right half to drag the camera from (no buttons)",
+                  "M1": "the punch button",
+                  "1": "move 1 button", "2": "move 2 button", "3": "move 3 button (stomp)", "4": "move 4 button (counter)",
+                  "Block": "the block button",
+                  "Dash": "the dash button",
+              ]
+              @Published var points: [String: CGPoint] = [:]
+              @Published var turnScale: Double = 0.0008     // finger travel (part of screen width) per PC mouse count
+              @Published var stickReach: Double = 0.09      // how far up the thumb pushes the joystick (part of screen height)
+
+              init() {
+                  let d = UserDefaults.standard
+                  if let raw = d.dictionary(forKey: "layout") as? [String: [Double]] {
+                      for (k, v) in raw where v.count == 2 { points[k] = CGPoint(x: v[0], y: v[1]) }
+                  }
+                  if d.object(forKey: "turnScale") != nil { turnScale = d.double(forKey: "turnScale") }
+                  if d.object(forKey: "stickReach") != nil { stickReach = d.double(forKey: "stickReach") }
+              }
+
+              func save() {
+                  let d = UserDefaults.standard
+                  d.set(points.mapValues { [Double($0.x), Double($0.y)] }, forKey: "layout")
+                  d.set(turnScale, forKey: "turnScale")
+                  d.set(stickReach, forKey: "stickReach")
+              }
+
+              var missing: [String] { Layout.names.filter { points[$0] == nil } }
+          }
+
+          /// The brain's "keyboard and mouse" -> fingers on the TV.
+          /// Finger ids 900+ so they never clash with your own fingers on the iPad pad.
+          final class TouchInput: BotInput {
+              let send: (String) -> Void
+              var pts: [String: CGPoint] = [:]
+              var turnScale = 0.0008
+              var stickReach = 0.09
+              var acts: [String] = []                    // what it pressed this frame (shown on screen)
+
+              private let JOY = 901, BLOCK = 904
+              private var walking = false
+              private var blockHeld = false
+              private var camId = 902
+              private var camDown = false
+              private var camX = 0.0, camY = 0.0, camStartX = 0.0
+              private var lastTurn = 0.0
+
+              init(send: @escaping (String) -> Void) { self.send = send }
+
+              private func f(_ v: Double) -> String { String(format: "%.4f", min(max(v, 0), 1)) }
+              private func now() -> Double { Date().timeIntervalSince1970 }
+
+              func walk(_ on: Bool) {
+                  if on == walking { return }
+                  guard let j = pts["Joystick"] else { return }
+                  walking = on
+                  if on {
+                      send("D \(JOY) \(f(Double(j.x))) \(f(Double(j.y)))")
+                      send("M \(JOY) \(f(Double(j.x))) \(f(Double(j.y) - stickReach))")
+                      acts.append("walk")
+                  } else {
+                      send("U \(JOY)")
+                      acts.append("stop")
+                  }
+              }
+
+              func turn(_ counts: Double) {
+                  guard let c = pts["Camera"], abs(counts) >= 0.5 else { return }
+                  let dx = counts * turnScale
+                  if !camDown {
+                      camX = Double(c.x); camY = Double(c.y); camStartX = camX
+                      send("D \(camId) \(f(camX)) \(f(camY))")
+                      camDown = true
+                  }
+                  camX += dx
+                  if abs(camX - camStartX) > 0.22 || camX < 0.02 || camX > 0.98 {
+                      // finger ran out of room: lift it and put a new one down at the start spot
+                      send("U \(camId)")
+                      camId = camId == 902 ? 903 : 902
+                      camX = Double(c.x) + dx; camStartX = Double(c.x)
+                      send("D \(camId) \(f(Double(c.x))) \(f(camY))")
+                  }
+                  send("M \(camId) \(f(camX)) \(f(camY))")
+                  lastTurn = now()
+                  acts.append(String(format: "turn %+.0f", counts))
+              }
+
+              /// Call once per frame: lifts the camera finger when the brain stopped turning.
+              func frameDone() {
+                  if camDown && now() - lastTurn > 0.15 {
+                      send("U \(camId)")
+                      camDown = false
+                  }
+              }
+
+              func click() { tap("M1"); acts.append("M1") }
+
+              func key(_ k: String) {
+                  let name = k == "q" ? "Dash" : k
+                  tap(name)
+                  acts.append(k == "q" ? "DASH" : (k == "4" ? "COUNTER" : "move \(k)"))
+              }
+
+              func hold(_ k: String, _ on: Bool) {
+                  guard k == "f", let b = pts["Block"], on != blockHeld else { return }
+                  blockHeld = on
+                  if on { send("D \(BLOCK) \(f(Double(b.x))) \(f(Double(b.y)))"); acts.append("BLOCK") }
+                  else { send("U \(BLOCK)") }
+              }
+
+              func release() {
+                  if walking { send("U \(JOY)") }
+                  if blockHeld { send("U \(BLOCK)") }
+                  if camDown { send("U \(camId)") }
+                  walking = false; blockHeld = false; camDown = false
+              }
+
+              private func tap(_ name: String) {
+                  guard let p = pts[name] else { return }
+                  send("T \(f(Double(p.x))) \(f(Double(p.y)))")
               }
           }
           __TSBLINK_EOF__

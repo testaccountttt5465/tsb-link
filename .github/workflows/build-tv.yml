@@ -735,6 +735,7 @@ jobs:
               final ArrayList<float[]> taps = new ArrayList<>();
               final Handler main = new Handler(Looper.getMainLooper());
               volatile boolean alive;
+              int ghost = 0;
               int sw = 1920, sh = 1080;
 
               @Override
@@ -768,6 +769,10 @@ jobs:
                                   f.x = f.lx = clampX(Float.parseFloat(a[2]));
                                   f.y = f.ly = clampY(Float.parseFloat(a[3]));
                                   Finger old = fingers.put(Integer.parseInt(a[1]), f);
+                                  if (old != null && old.last != null) {        // same id pressed again before the old one was lifted:
+                                      old.up = true;                            // finish the old stroke properly
+                                      fingers.put(-(++ghost), old);
+                                  }
                                   break;
                               }
                               case "M": {
