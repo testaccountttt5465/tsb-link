@@ -23,19 +23,12 @@ jobs:
             bundleIdPrefix: com.egg
             deploymentTarget:
               iOS: "16.0"
-          packages:
-            onnxruntime:
-              url: https://github.com/microsoft/onnxruntime-swift-package-manager
-              exactVersion: 1.24.2
           targets:
             TSBLink:
               type: application
               platform: iOS
               sources:
                 - path: Sources
-              dependencies:
-                - package: onnxruntime
-                  product: onnxruntime
               settings:
                 PRODUCT_BUNDLE_IDENTIFIER: com.egg.tsblink
                 PRODUCT_NAME: TSBLink
@@ -79,7 +72,7 @@ jobs:
                       do {
                           let d = try Detector()
                           self.detector = d
-                          DispatchQueue.main.async { self.info = d.usingCoreML ? "Detector ready (CoreML)" : "Detector ready (CPU)" }
+                          DispatchQueue.main.async { self.info = d.usingCoreML ? "Detector ready (CoreML)" : "Detector ready" }
                       } catch {
                           DispatchQueue.main.async { self.info = "Detector failed: \(error.localizedDescription)" }
                       }
@@ -218,7 +211,8 @@ jobs:
           cat > 'ipad/Sources/Detector.swift' <<'__TSBLINK_EOF__'
           import Foundation
           import CoreGraphics
-          import OnnxRuntimeBindings
+          import CoreML
+          import Vision
 
           struct Det {
               var x1: CGFloat, y1: CGFloat, x2: CGFloat, y2: CGFloat   // 0..1 of the frame
@@ -226,77 +220,51 @@ jobs:
           }
 
           /// The same YOLO player detector the PC bot uses (rblx-yolo-orca, 1280x736 input),
-          /// run with ONNX Runtime (CoreML / Neural Engine when available).
+          /// converted to CoreML so it runs on the iPad's Neural Engine / GPU.
           final class Detector {
-              static let inW = 1280, inH = 736
               let minConf: Float = 0.35
-              private let env: ORTEnv
-              private let session: ORTSession
-              private var rgba = [UInt8](repeating: 0, count: Detector.inW * Detector.inH * 4)
-              private var input = [Float](repeating: 0, count: 3 * Detector.inW * Detector.inH)
-              let usingCoreML: Bool
+              private let model: VNCoreMLModel
+              let usingCoreML = true
 
               init() throws {
-                  guard let path = Bundle.main.path(forResource: "rblx-yolo-orca", ofType: "onnx") else {
+                  guard let url = Bundle.main.url(forResource: "rblx-yolo-orca", withExtension: "mlmodelc") else {
                       throw NSError(domain: "TSBLink", code: 1, userInfo: [NSLocalizedDescriptionKey: "model file missing from the app"])
                   }
-                  env = try ORTEnv(loggingLevel: ORTLoggingLevel.warning)
-                  let opts = try ORTSessionOptions()
-                  var coreml = false
-                  do {
-                      try opts.appendCoreMLExecutionProvider(with: ORTCoreMLExecutionProviderOptions())
-                      coreml = true
-                  } catch { coreml = false }
-                  usingCoreML = coreml
-                  session = try ORTSession(env: env, modelPath: path, sessionOptions: opts)
+                  let cfg = MLModelConfiguration()
+                  cfg.computeUnits = .all
+                  model = try VNCoreMLModel(for: try MLModel(contentsOf: url, configuration: cfg))
               }
 
               func detect(_ img: CGImage) throws -> [Det] {
-                  let W = Detector.inW, H = Detector.inH
-                  let w0 = CGFloat(img.width), h0 = CGFloat(img.height)
-                  let r = min(CGFloat(W) / w0, CGFloat(H) / h0)
-                  let nw = (w0 * r).rounded(), nh = (h0 * r).rounded()
-                  let px = ((CGFloat(W) - nw) / 2).rounded(.down), py = ((CGFloat(H) - nh) / 2).rounded(.down)
-
-                  // letterbox into a gray 1280x736 RGBA buffer (row 0 = top)
-                  rgba.withUnsafeMutableBytes { raw in
-                      memset(raw.baseAddress!, 114, raw.count)
-                      let ctx = CGContext(data: raw.baseAddress, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-                      ctx.interpolationQuality = .low
-                      // CG's origin is bottom-left: flip y so the picture lands at row py from the top
-                      ctx.draw(img, in: CGRect(x: px, y: CGFloat(H) - py - nh, width: nw, height: nh))
+                  let req = VNCoreMLRequest(model: model)
+                  req.imageCropAndScaleOption = .scaleFill          // 1280x720 -> 1280x736: a tiny stretch, undone below
+                  try VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
+                  guard let obs = req.results?.first as? VNCoreMLFeatureValueObservation,
+                        let arr = obs.featureValue.multiArrayValue, arr.shape.count == 3 else { return [] }
+                  // [1, 5, n]: cx cy w h conf, in model pixels (1280 x 736)
+                  let n = arr.shape[2].intValue
+                  let s1 = arr.strides[1].intValue, s2 = arr.strides[2].intValue
+                  var get: (Int, Int) -> Float
+                  switch arr.dataType {
+                  case .float32:
+                      let p = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+                      get = { c, i in p[c * s1 + i * s2] }
+                  case .float16:
+                      let p = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+                      get = { c, i in Float(p[c * s1 + i * s2]) }
+                  case .double:
+                      let p = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+                      get = { c, i in Float(p[c * s1 + i * s2]) }
+                  default:
+                      get = { c, i in arr[[0, NSNumber(value: c), NSNumber(value: i)]].floatValue }
                   }
-                  // RGBA bytes -> planar RGB floats 0..1
-                  let plane = W * H
-                  rgba.withUnsafeBufferPointer { src in
-                      input.withUnsafeMutableBufferPointer { dst in
-                          let s = src.baseAddress!, d = dst.baseAddress!
-                          for i in 0..<plane {
-                              d[i] = Float(s[i * 4]) / 255
-                              d[plane + i] = Float(s[i * 4 + 1]) / 255
-                              d[2 * plane + i] = Float(s[i * 4 + 2]) / 255
-                          }
-                      }
-                  }
-                  let data = input.withUnsafeBufferPointer { NSMutableData(bytes: $0.baseAddress!, length: $0.count * 4) }
-                  let tensor = try ORTValue(tensorData: data, elementType: ORTTensorElementDataType.float,
-                                            shape: [1, 3, NSNumber(value: H), NSNumber(value: W)])
-                  let outs = try session.run(withInputs: ["images": tensor], outputNames: ["output0"], runOptions: nil)
-                  guard let out = outs["output0"] else { return [] }
-                  let od = try out.tensorData() as Data
-                  let n = od.count / 4 / 5                         // [1, 5, n]: cx cy w h conf
+                  let mw: CGFloat = 1280, mh: CGFloat = 736
                   var dets: [Det] = []
-                  od.withUnsafeBytes { raw in
-                      let f = raw.bindMemory(to: Float.self)
-                      for i in 0..<n {
-                          let c = f[4 * n + i]
-                          if c < minConf { continue }
-                          let cx = CGFloat(f[i]), cy = CGFloat(f[n + i]), bw = CGFloat(f[2 * n + i]), bh = CGFloat(f[3 * n + i])
-                          dets.append(Det(x1: (cx - bw / 2 - px) / r / w0, y1: (cy - bh / 2 - py) / r / h0,
-                                          x2: (cx + bw / 2 - px) / r / w0, y2: (cy + bh / 2 - py) / r / h0, conf: c))
-                      }
+                  for i in 0..<n {
+                      let c = get(4, i)
+                      if c < minConf { continue }
+                      let cx = CGFloat(get(0, i)), cy = CGFloat(get(1, i)), bw = CGFloat(get(2, i)), bh = CGFloat(get(3, i))
+                      dets.append(Det(x1: (cx - bw / 2) / mw, y1: (cy - bh / 2) / mh, x2: (cx + bw / 2) / mw, y2: (cy + bh / 2) / mh, conf: c))
                   }
                   return Detector.nms(dets, 0.5)
               }
@@ -461,23 +429,21 @@ jobs:
               }
           }
           __TSBLINK_EOF__
-      - name: Make the detector model (same one the PC bot uses, 1280x736)
+      - name: Make the detector model (same one the PC bot uses, 1280x736) as CoreML
         run: |
-          python -m pip install --quiet ultralytics onnx onnxslim onnxruntime
+          python -m pip install --quiet "torch==2.5.1" "torchvision==0.20.1" "coremltools==8.1" ultralytics
           git clone --depth 1 https://github.com/rolpon-cpp/roblox-yolo-detector model-src
           python - <<'PY'
           from ultralytics import YOLO
-          import onnxruntime as ort, shutil, os
-          p = YOLO("model-src/models/rblx-yolo-orca.pt").export(format="onnx", imgsz=[736, 1280], opset=17, simplify=True)
-          s = ort.InferenceSession(p, providers=["CPUExecutionProvider"])
-          i, o = s.get_inputs()[0], s.get_outputs()[0]
-          print("input", i.name, i.shape, "output", o.name, o.shape)
-          assert i.name == "images" and list(i.shape) == [1, 3, 736, 1280], "unexpected input"
-          assert o.name == "output0" and list(o.shape)[:2] == [1, 5], "unexpected output"
-          os.makedirs("ipad/Sources/Resources", exist_ok=True)
-          shutil.copy(p, "ipad/Sources/Resources/rblx-yolo-orca.onnx")
-          print("model bytes", os.path.getsize(p))
+          import coremltools as ct, shutil
+          p = YOLO("model-src/models/rblx-yolo-orca.pt").export(format="coreml", imgsz=[736, 1280], nms=False, half=False)
+          print("exported", p)
+          spec = ct.utils.load_spec(p)
+          print(spec.description)
+          shutil.move(p, "rblx-yolo-orca.mlpackage")
           PY
+          xcrun coremlcompiler compile rblx-yolo-orca.mlpackage .
+          ls -la rblx-yolo-orca.mlmodelc
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -491,11 +457,12 @@ jobs:
             -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee ../xcodebuild.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)" || true
-          test -d build/Build/Products/Release-iphoneos/TSBLink.app
+          test -d build/Build/Products/Release-iphoneos/TSBLink.app || { grep -n -B3 -A12 "error" ../xcodebuild.log | head -200; tail -40 ../xcodebuild.log; exit 1; }
       - name: Package IPA
         run: |
           APP=ipad/build/Build/Products/Release-iphoneos/TSBLink.app
-          test -f "$APP/rblx-yolo-orca.onnx" || { echo "model not inside the app"; ls "$APP"; exit 1; }
+          cp -R rblx-yolo-orca.mlmodelc "$APP/"
+          ls "$APP"
           mkdir -p Payload && cp -R "$APP" Payload/
           zip -qry TSBLink-unsigned.ipa Payload
           ls -la TSBLink-unsigned.ipa
