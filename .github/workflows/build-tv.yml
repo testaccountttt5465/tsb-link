@@ -98,6 +98,183 @@ jobs:
           </manifest>
           __TSBLINK_EOF__
           mkdir -p 'tv/app/src/main/java/com/tsblink'
+          cat > 'tv/app/src/main/java/com/tsblink/Adb.java' <<'__TSBLINK_EOF__'
+          package com.tsblink;
+
+          import java.io.DataInputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.OutputStream;
+          import java.math.BigInteger;
+          import java.net.InetSocketAddress;
+          import java.net.Socket;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.charset.StandardCharsets;
+          import java.security.KeyFactory;
+          import java.security.KeyPair;
+          import java.security.KeyPairGenerator;
+          import java.security.PrivateKey;
+          import java.security.interfaces.RSAPublicKey;
+          import java.security.spec.PKCS8EncodedKeySpec;
+          import java.security.spec.X509EncodedKeySpec;
+          import java.util.Base64;
+
+          import javax.crypto.Cipher;
+
+          /**
+           * Tiny ADB client. The TV talks to its OWN adb (network debugging, port 5555), so the app can
+           * run shell commands the normal app sandbox can't (turn on its accessibility service, etc).
+           * First time, the TV shows "Allow debugging?" - tick "Always allow" and press OK.
+           */
+          public final class Adb implements AutoCloseable {
+              static final int CNXN = 0x4e584e43, AUTH = 0x48545541, OPEN = 0x4e45504f,
+                      OKAY = 0x59414b4f, CLSE = 0x45534c43, WRTE = 0x45545257, STLS = 0x534c5453;
+              static final int VERSION = 0x01000001, MAXDATA = 256 * 1024;
+
+              static final byte[] SHA1_PREFIX = {0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14};
+
+              final Socket sock;
+              final DataInputStream in;
+              final OutputStream out;
+              int nextId = 1;
+
+              static final class Msg { int cmd, a0, a1; byte[] data; }
+
+              /** Connects and authenticates. waitMs = how long to wait for the user to accept the prompt. */
+              public Adb(String host, int port, KeyPair key, int waitMs) throws Exception {
+                  sock = new Socket();
+                  sock.connect(new InetSocketAddress(host, port), 3000);
+                  sock.setTcpNoDelay(true);
+                  in = new DataInputStream(sock.getInputStream());
+                  out = sock.getOutputStream();
+                  send(CNXN, VERSION, MAXDATA, "host::tsblink\0".getBytes(StandardCharsets.UTF_8));
+                  boolean sentSig = false, sentKey = false;
+                  sock.setSoTimeout(8000);
+                  while (true) {
+                      Msg m = read();
+                      if (m.cmd == CNXN) break;
+                      if (m.cmd == STLS) throw new IOException("this adb wants TLS (wireless debugging) - turn on plain USB/network debugging instead");
+                      if (m.cmd != AUTH || m.a0 != 1) throw new IOException("unexpected adb reply " + Integer.toHexString(m.cmd));
+                      if (!sentSig) {
+                          send(AUTH, 2, 0, sign(key.getPrivate(), m.data));
+                          sentSig = true;
+                      } else if (!sentKey) {
+                          send(AUTH, 3, 0, publicKeyBlob((RSAPublicKey) key.getPublic()));
+                          sentKey = true;
+                          sock.setSoTimeout(waitMs);       // the user has to press "Allow" on the TV now
+                      } else {
+                          throw new IOException("debugging was not allowed on the TV");
+                      }
+                  }
+                  sock.setSoTimeout(15000);
+              }
+
+              /** Runs one shell command and returns everything it printed. */
+              public String shell(String cmd) throws IOException {
+                  int local = nextId++;
+                  send(OPEN, local, 0, ("shell:" + cmd + "\0").getBytes(StandardCharsets.UTF_8));
+                  StringBuilder sb = new StringBuilder();
+                  int remote = 0;
+                  while (true) {
+                      Msg m;
+                      try { m = read(); } catch (java.net.SocketTimeoutException e) { break; }
+                      if (m.a1 != local && m.cmd != CNXN) continue;
+                      if (m.cmd == OKAY) { remote = m.a0; continue; }
+                      if (m.cmd == WRTE) {
+                          sb.append(new String(m.data, StandardCharsets.UTF_8));
+                          remote = m.a0;
+                          send(OKAY, local, remote, null);
+                          continue;
+                      }
+                      if (m.cmd == CLSE) {
+                          if (remote != 0) send(CLSE, local, remote, null);
+                          break;
+                      }
+                  }
+                  return sb.toString();
+              }
+
+              @Override public void close() { try { sock.close(); } catch (IOException ignored) { } }
+
+              void send(int cmd, int a0, int a1, byte[] data) throws IOException {
+                  int len = data == null ? 0 : data.length;
+                  int sum = 0;
+                  if (data != null) for (byte b : data) sum += b & 0xff;
+                  ByteBuffer h = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+                  h.putInt(cmd).putInt(a0).putInt(a1).putInt(len).putInt(sum).putInt(~cmd);
+                  out.write(h.array());
+                  if (len > 0) out.write(data);
+                  out.flush();
+              }
+
+              Msg read() throws IOException {
+                  byte[] hb = new byte[24];
+                  in.readFully(hb);
+                  ByteBuffer h = ByteBuffer.wrap(hb).order(ByteOrder.LITTLE_ENDIAN);
+                  Msg m = new Msg();
+                  m.cmd = h.getInt(); m.a0 = h.getInt(); m.a1 = h.getInt();
+                  int len = h.getInt();
+                  h.getInt(); h.getInt();
+                  if (len < 0 || len > 4 * 1024 * 1024) throw new IOException("bad adb packet");
+                  m.data = new byte[len];
+                  in.readFully(m.data);
+                  return m;
+              }
+
+              /** adb signs the 20 byte token as if it were a SHA-1 digest (PKCS#1 v1.5). */
+              static byte[] sign(PrivateKey k, byte[] token) throws Exception {
+                  byte[] block = new byte[SHA1_PREFIX.length + token.length];
+                  System.arraycopy(SHA1_PREFIX, 0, block, 0, SHA1_PREFIX.length);
+                  System.arraycopy(token, 0, block, SHA1_PREFIX.length, token.length);
+                  Cipher c = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+                  c.init(Cipher.ENCRYPT_MODE, k);
+                  return c.doFinal(block);
+              }
+
+              /** Android's adb public key format (mincrypt RSAPublicKey struct, base64) + name. */
+              static byte[] publicKeyBlob(RSAPublicKey pub) {
+                  final int words = 2048 / 32;
+                  BigInteger n = pub.getModulus();
+                  BigInteger r32 = BigInteger.ONE.shiftLeft(32);
+                  BigInteger n0inv = n.mod(r32).modInverse(r32).negate().mod(r32);
+                  BigInteger rr = BigInteger.ONE.shiftLeft(4096).mod(n);
+                  ByteBuffer b = ByteBuffer.allocate(4 + 4 + words * 4 + words * 4 + 4).order(ByteOrder.LITTLE_ENDIAN);
+                  b.putInt(words);
+                  b.putInt(n0inv.intValue());
+                  for (int i = 0; i < words; i++) b.putInt(n.shiftRight(32 * i).mod(r32).intValue());
+                  for (int i = 0; i < words; i++) b.putInt(rr.shiftRight(32 * i).mod(r32).intValue());
+                  b.putInt(pub.getPublicExponent().intValue());
+                  String s = Base64.getEncoder().encodeToString(b.array()) + " tsblink@tv\0";
+                  return s.getBytes(StandardCharsets.UTF_8);
+              }
+
+              /** Loads the app's adb key, or makes one the first time. */
+              static KeyPair key(File dir) throws Exception {
+                  File pk = new File(dir, "adbkey.der"), pu = new File(dir, "adbkey.pub.der");
+                  KeyFactory kf = KeyFactory.getInstance("RSA");
+                  if (pk.exists() && pu.exists()) {
+                      return new KeyPair(kf.generatePublic(new X509EncodedKeySpec(readAll(pu))),
+                              kf.generatePrivate(new PKCS8EncodedKeySpec(readAll(pk))));
+                  }
+                  KeyPairGenerator g = KeyPairGenerator.getInstance("RSA");
+                  g.initialize(2048);
+                  KeyPair kp = g.generateKeyPair();
+                  try (FileOutputStream o = new FileOutputStream(pk)) { o.write(kp.getPrivate().getEncoded()); }
+                  try (FileOutputStream o = new FileOutputStream(pu)) { o.write(kp.getPublic().getEncoded()); }
+                  return kp;
+              }
+
+              static byte[] readAll(File f) throws IOException {
+                  byte[] d = new byte[(int) f.length()];
+                  try (DataInputStream i = new DataInputStream(new FileInputStream(f))) { i.readFully(d); }
+                  return d;
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'tv/app/src/main/java/com/tsblink'
           cat > 'tv/app/src/main/java/com/tsblink/CaptureService.java' <<'__TSBLINK_EOF__'
           package com.tsblink;
 
@@ -403,6 +580,11 @@ jobs:
                   });
                   col.addView(acc);
 
+                  Button fix = new Button(this);
+                  fix.setText("3. Touch won't stay on? Fix it (uses ADB - see below)");
+                  fix.setOnClickListener(v -> fixTouch());
+                  col.addView(fix);
+
                   Button stop = new Button(this);
                   stop.setText("Stop sharing");
                   stop.setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
@@ -419,13 +601,65 @@ jobs:
                   tick();
               }
 
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (Hub.touch == null && !settingOn()) selfEnable();
+              }
+
+              static final String ME = "com.tsblink/com.tsblink.TouchService";
+              volatile String fixMsg = "";
+
+              boolean settingOn() {
+                  String v = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                  return v != null && (v.contains(ME) || v.contains("com.tsblink/.TouchService"));
+              }
+
+              /** With WRITE_SECURE_SETTINGS (granted once by the fix) the app can switch its touch service back on by itself. */
+              boolean selfEnable() {
+                  if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") != android.content.pm.PackageManager.PERMISSION_GRANTED) return false;
+                  try {
+                      String v = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                      if (v == null || v.isEmpty()) v = ME; else if (!v.contains("com.tsblink/")) v = v + ":" + ME;
+                      Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, v);
+                      Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+                      return true;
+                  } catch (Exception e) { fixMsg = "self-enable failed: " + e.getMessage(); return false; }
+              }
+
+              void fixTouch() {
+                  if (selfEnable()) { fixMsg = "Touch control switched on (permission already granted)."; return; }
+                  fixMsg = "Connecting to the TV's own ADB... if a box pops up: tick 'Always allow' and press OK.";
+                  new Thread(() -> {
+                      StringBuilder log = new StringBuilder();
+                      Exception last = null;
+                      for (String host : new String[]{"127.0.0.1", localIp()}) {
+                          try (Adb a = new Adb(host, 5555, Adb.key(getFilesDir()), 60000)) {
+                              String cur = a.shell("settings get secure enabled_accessibility_services").trim();
+                              String v = (cur.isEmpty() || cur.equals("null")) ? ME : (cur.contains("com.tsblink/") ? cur : cur + ":" + ME);
+                              log.append(a.shell("appops set com.tsblink ACCESS_RESTRICTED_SETTINGS allow 2>&1"));
+                              log.append(a.shell("pm grant com.tsblink android.permission.WRITE_SECURE_SETTINGS 2>&1"));
+                              log.append(a.shell("appops set com.tsblink PROJECT_MEDIA allow 2>&1"));
+                              log.append(a.shell("settings put secure enabled_accessibility_services '" + v + "' 2>&1"));
+                              log.append(a.shell("settings put secure accessibility_enabled 1 2>&1"));
+                              String now = a.shell("settings get secure enabled_accessibility_services").trim();
+                              fixMsg = "Fix done. Setting is now: " + now + (log.toString().trim().isEmpty() ? "" : "\n" + log.toString().trim());
+                              return;
+                          } catch (Exception e) { last = e; }
+                      }
+                      fixMsg = "Couldn't reach the TV's ADB (" + (last == null ? "?" : last.getMessage()) + ").\n"
+                              + "Turn it on: Settings > System > About > click 'Android TV OS build' 7 times,\n"
+                              + "then Settings > System > Developer options > USB debugging ON. Then press 3 again.";
+                  }, "adbfix").start();
+              }
+
               void tick() {
                   String ip = localIp();
                   info.setText("On the iPad app, connect to:  " + ip + "\n\n"
                           + "Screen sharing: " + (Hub.capture != null ? "ON (" + Hub.width + "x" + Hub.height + ")" : "off") + "\n"
-                          + "Touch control: " + (Hub.touch != null ? "ON" : "off - turn it on in step 2") + "\n"
+                          + "Touch control: " + (Hub.touch != null ? "ON" : (settingOn() ? "setting is on but the service isn't running" : "off - turn it on in step 2")) + "\n"
                           + "iPad connected: " + (Hub.clients > 0 ? "yes" : "no") + "    frames sent: " + Hub.framesSent + "\n"
-                          + Hub.status + "\n\n"
+                          + Hub.status + "\n" + fixMsg + "\n\n"
                           + "After both are ON: press Home, open Roblox, join TSB.\n"
                           + "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")");
                   ui.postDelayed(this::tick, 1000);
