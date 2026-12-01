@@ -863,7 +863,7 @@ jobs:
                   st = adb.open("hid -");
                   StringBuilder d = new StringBuilder();
                   for (int i = 0; i < DESC.length; i++) { if (i > 0) d.append(','); d.append(DESC[i]); }
-                  st.write(("{\"id\":1,\"command\":\"register\",\"name\":\"TSB Bot Pad\",\"vid\":4660,\"pid\":22136,"
+                  st.write(("{\"id\":1,\"command\":\"register\",\"name\":\"TSB Bot Pad\",\"vid\":4660,\"pid\":22137,"
                           + "\"bus\":\"usb\",\"descriptor\":[" + d + "]}\n").getBytes(StandardCharsets.UTF_8));
                   Thread.sleep(300);
                   buttons = 0; hat = 8; lx = ly = rx = ry = 0;
