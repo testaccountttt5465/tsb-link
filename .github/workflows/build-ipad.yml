@@ -71,7 +71,7 @@ jobs:
               private let q = DispatchQueue(label: "detect", qos: .userInitiated)
 
               // fighting (only touched on q)
-              var input: TouchInput?
+              var input: PadInput?
               private var fight: FightBrain?
               private var botOn = false
               private var lastLine = 0.0
@@ -90,18 +90,17 @@ jobs:
 
               func setup(send: @escaping (String) -> Void) {
                   q.async {
-                      let i = TouchInput(send: send)
+                      let i = PadInput(send: send)
                       self.input = i
                       self.fight = FightBrain(i)
                   }
               }
 
-              func setBot(_ on: Bool, layout: Layout) {
-                  let pts = layout.points, ts = layout.turnScale, sr = layout.stickReach
+              func setBot(_ on: Bool, settings: BotSettings) {
+                  let tf = settings.turnFull, mb = settings.moveButtons
                   q.async {
-                      self.input?.pts = pts
-                      self.input?.turnScale = ts
-                      self.input?.stickReach = sr
+                      self.input?.turnFull = tf
+                      self.input?.moveButtons = mb
                       if self.botOn && !on { self.input?.release(); self.fight?.reset() }
                       if on && !self.botOn, let i = self.input { self.fight = FightBrain(i) }   // fresh start
                       self.botOn = on
@@ -124,7 +123,15 @@ jobs:
                       let W = Double(img.width), H = Double(img.height)
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
                       fb.step(boxes, W, H, Date().timeIntervalSince1970)
-                      inp.frameDone()
+                      if let t = fb.seenTarget {
+                          let unit = fb.seenMe?.h ?? ((fb.myH ?? 0.15) * H)
+                          let mx = fb.seenMe?.cx ?? fb.spot[0] * W
+                          let feet = fb.seenMe?.y2 ?? ((fb.feetY ?? 0.6) * H)
+                          inp.setAim(((t.cx - mx) / unit, -(t.y2 - feet) / unit * 2.0))
+                      } else {
+                          inp.setAim(nil)
+                      }
+                      inp.frameDone(state: fb.state)
                       let acts = inp.acts.joined(separator: " "); inp.acts = []
                       func rect(_ b: Box?) -> CGRect? { b.map { CGRect(x: $0.x1 / W, y: $0.y1 / H, width: $0.w / W, height: $0.h / H) } }
                       let me = rect(fb.seenMe), tg = rect(fb.seenTarget)
@@ -143,13 +150,11 @@ jobs:
           struct ContentView: View {
               @StateObject private var link = Link()
               @StateObject private var brain = Brain()
-              @StateObject private var layout = Layout()
+              @StateObject private var settings = BotSettings()
               @AppStorage("tvHost") private var host = "192.168.1.50"
               @State private var showBoxes = true
-              @State private var control = true
+              @State private var control = false
               @State private var bot = false
-              @State private var setupOn = false
-              @State private var setupIdx = 0
 
               var body: some View {
                   VStack(spacing: 6) {
@@ -165,12 +170,7 @@ jobs:
                           Toggle("Boxes", isOn: $showBoxes).fixedSize()
                           Toggle("Touch", isOn: $control).fixedSize()
                           Toggle("BOT", isOn: $bot).fixedSize().tint(.red)
-                              .disabled(!layout.missing.isEmpty || !link.connected)
-                          Button(setupOn ? "Done" : "Setup buttons") {
-                              setupOn.toggle()
-                              if setupOn { bot = false; setupIdx = 0 } else { layout.save() }
-                          }
-                          .buttonStyle(.bordered)
+                              .disabled(!link.connected)
                           Spacer()
                       }
                       HStack {
@@ -181,21 +181,22 @@ jobs:
                               .monospacedDigit()
                       }
                       .font(.caption)
-                      if setupOn {
-                          setupBar
-                      } else if !layout.missing.isEmpty {
-                          Text("Before the bot can fight: tap the TV picture once so TSB shows its touch buttons, then press Setup buttons.")
-                              .font(.caption).foregroundColor(.orange).frame(maxWidth: .infinity, alignment: .leading)
-                      } else {
-                          HStack {
-                              Text("Turn speed").font(.caption)
-                              Slider(value: Binding(get: { log10(layout.turnScale) },
-                                                    set: { layout.turnScale = pow(10, $0); layout.save(); brain.setBot(bot, layout: layout) }),
-                                     in: -3.8 ... -2.4).frame(maxWidth: 220)
-                              Text(String(format: "%.5f", layout.turnScale)).font(.caption2).monospacedDigit()
-                              Text(brain.botLine).font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                      HStack {
+                          Text("Turn speed").font(.caption)
+                          Slider(value: Binding(get: { -log10(settings.turnFull) },
+                                                set: { settings.turnFull = pow(10, -$0); brain.setBot(bot, settings: settings) }),
+                                 in: -2.4 ... -1.0).frame(maxWidth: 160)
+                          ForEach(0..<4, id: \.self) { i in
+                              Picker("\(i + 1)", selection: Binding(get: { settings.moveButtons[i] },
+                                                                   set: { settings.moveButtons[i] = $0; brain.setBot(bot, settings: settings) })) {
+                                  ForEach(BotSettings.buttonNames, id: \.self) { Text("\(i + 1) = \($0)").tag($0) }
+                              }
+                              .pickerStyle(.menu).fixedSize()
                           }
+                          Spacer()
                       }
+                      Text(brain.botLine.isEmpty ? link.tvMsg : brain.botLine + "   | TV: " + link.tvMsg)
+                          .font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                       Text(brain.info).font(.caption2).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
 
                       GeometryReader { geo in
@@ -215,28 +216,7 @@ jobs:
                                   if let m = brain.meBox { box(m, fit, .blue, 3) }
                                   if let t = brain.targetBox { box(t, fit, .green, 3) }
                               }
-                              if setupOn || bot {
-                                  ForEach(Layout.names, id: \.self) { n in
-                                      if let p = layout.points[n] {
-                                          Text(n).font(.caption2.bold()).padding(3)
-                                              .background(Circle().fill(Color.yellow.opacity(0.75)).frame(width: 34, height: 34))
-                                              .foregroundColor(.black)
-                                              .position(x: fit.minX + p.x * fit.width, y: fit.minY + p.y * fit.height)
-                                      }
-                                  }
-                              }
-                              if setupOn && link.image != nil {
-                                  Color.white.opacity(0.001)
-                                      .frame(width: fit.width, height: fit.height)
-                                      .offset(x: fit.minX, y: fit.minY)
-                                      .gesture(DragGesture(minimumDistance: 0).onEnded { v in
-                                          let n = Layout.names[setupIdx]
-                                          layout.points[n] = CGPoint(x: min(max(v.location.x / fit.width, 0), 1),
-                                                                     y: min(max(v.location.y / fit.height, 0), 1))
-                                          layout.save()
-                                          if setupIdx < Layout.names.count - 1 { setupIdx += 1 }
-                                      })
-                              } else if control && link.image != nil {
+                              if control && link.image != nil {
                                   TouchPad(send: { link.send($0) })
                                       .frame(width: fit.width, height: fit.height)
                                       .offset(x: fit.minX, y: fit.minY)
@@ -251,20 +231,7 @@ jobs:
                       let l = link
                       brain.setup(send: { l.send($0) })
                   }
-                  .onChange(of: bot) { on in brain.setBot(on, layout: layout) }
-              }
-
-              var setupBar: some View {
-                  let n = Layout.names[setupIdx]
-                  return HStack {
-                      Button("<") { if setupIdx > 0 { setupIdx -= 1 } }.buttonStyle(.bordered)
-                      Text("Tap on the picture: \(n)").bold()
-                      Text("- \(Layout.help[n] ?? "")").font(.caption)
-                      Button(">") { if setupIdx < Layout.names.count - 1 { setupIdx += 1 } }.buttonStyle(.bordered)
-                      Spacer()
-                      Text("Joystick push").font(.caption)
-                      Slider(value: $layout.stickReach, in: 0.03 ... 0.2).frame(maxWidth: 120)
-                  }
+                  .onChange(of: bot) { on in brain.setBot(on, settings: settings) }
               }
 
               func box(_ r: CGRect, _ fit: CGRect, _ c: Color, _ w: CGFloat) -> some View {
@@ -1034,6 +1001,7 @@ jobs:
               @Published var connected = false
               @Published var streamFPS = 0.0
               @Published var pingMs = 0.0
+              @Published var tvMsg = ""
 
               var onFrame: ((CGImage) -> Void)?
               private var conn: NWConnection?
@@ -1132,6 +1100,16 @@ jobs:
                               DispatchQueue.main.async { self.pingMs = ms }
                               self.readType()
                           }
+                      } else if t == UInt8(ascii: "M") {
+                          self.read(4) { h in
+                              let len = self.int32(h, 0)
+                              if len <= 0 || len > 10000 { DispatchQueue.main.async { self.disconnect() }; return }
+                              self.read(len) { m in
+                                  let txt = String(data: m, encoding: .utf8) ?? ""
+                                  DispatchQueue.main.async { self.tvMsg = txt }
+                                  self.readType()
+                              }
+                          }
                       } else {
                           DispatchQueue.main.async { self.disconnect(); self.status = "Bad data from TV" }
                       }
@@ -1152,6 +1130,114 @@ jobs:
           }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/PadInput.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+
+          /// Bot settings kept between launches.
+          final class BotSettings: ObservableObject {
+              static let buttonNames = ["L1", "R1", "L2", "R2"]
+              static let buttonIndex = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10, "L3": 14]
+              @Published var turnFull: Double { didSet { save() } }        // PC mouse counts per frame = right stick all the way
+              @Published var moveButtons: [String] { didSet { save() } }  // moves 1..4 -> controller button
+
+              init() {
+                  let d = UserDefaults.standard
+                  turnFull = d.object(forKey: "turnFull") != nil ? d.double(forKey: "turnFull") : 60
+                  moveButtons = (d.array(forKey: "moveButtons") as? [String]) ?? ["L1", "L2", "R2", "R1"]
+              }
+              func save() {
+                  UserDefaults.standard.set(turnFull, forKey: "turnFull")
+                  UserDefaults.standard.set(moveButtons, forKey: "moveButtons")
+              }
+          }
+
+          /// The brain's "keyboard and mouse" -> the virtual controller on the TV.
+          /// TSB on controller: B = M1, X = block (hold), Y = dash, moves on the shoulder buttons.
+          final class PadInput: BotInput {
+              let send: (String) -> Void
+              var turnFull = 60.0
+              var moveButtons = ["L1", "L2", "R2", "R1"]
+              var acts: [String] = []
+
+              private var walking = false
+              private var turnNow = 0.0
+              private var turned = false
+              private var aim: (Double, Double)? = nil      // toward the enemy: x = right, y = forward (my heights)
+              private var lastSent = ""
+              private var lastSentAt = 0.0
+
+              init(send: @escaping (String) -> Void) { self.send = send }
+
+              func walk(_ on: Bool) {
+                  if on != walking { acts.append(on ? "walk" : "stop") }
+                  walking = on
+              }
+
+              func turn(_ counts: Double) {
+                  turnNow += counts
+                  turned = true
+              }
+
+              func click() { tap("B"); acts.append("M1") }
+
+              func key(_ k: String) {
+                  if k == "q" { tap("Y"); acts.append("DASH"); return }
+                  if let i = Int(k), i >= 1, i <= 4 {
+                      tap(moveButtons[i - 1])
+                      acts.append(k == "4" ? "COUNTER" : "move \(k)")
+                  }
+              }
+
+              func hold(_ k: String, _ on: Bool) {
+                  guard k == "f", let b = BotSettings.buttonIndex["X"] else { return }
+                  send("B \(b) \(on ? 1 : 0)")
+                  if on { acts.append("BLOCK") }
+              }
+
+              func release() {
+                  walking = false; turnNow = 0; turned = false
+                  send("R"); lastSent = ""
+              }
+
+              func setAim(_ a: (Double, Double)?) { aim = a }
+
+              private func tap(_ name: String) {
+                  if let b = BotSettings.buttonIndex[name] { send("K \(b)") }
+              }
+
+              /// Stick value with Roblox's dead zone skipped (small turns still turn).
+              private func stick(_ v: Double) -> Double {
+                  if abs(v) < 0.01 { return 0 }
+                  return (v > 0 ? 1 : -1) * (0.22 + 0.78 * min(1, abs(v)))
+              }
+
+              /// Once per frame, after the brain: send both sticks.
+              func frameDone(state: String) {
+                  var lx = 0.0, ly = 0.0
+                  if walking {
+                      if let a = aim, a.1 > -0.3 || abs(a.0) > 0.3 {
+                          let n = max(1e-6, (a.0 * a.0 + a.1 * a.1).squareRoot())
+                          lx = a.0 / n; ly = -a.1 / n
+                      } else {
+                          ly = -1
+                      }
+                  } else if (state == "ATTACK" || state == "ENEMY DOWN"), let a = aim, abs(a.0) > 0.35 {
+                      // standing and punching but it's off to my side: nudge the stick at it so I turn to face it
+                      let n = max(1e-6, (a.0 * a.0 + a.1 * a.1).squareRoot())
+                      lx = 0.45 * a.0 / n; ly = -0.45 * a.1 / n
+                  }
+                  let rx = turned ? stick(turnNow / max(1, turnFull)) : 0
+                  turnNow = 0; turned = false
+                  let line = String(format: "S %.3f %.3f %.3f %.3f", lx, ly, rx, 0.0)
+                  let now = Date().timeIntervalSince1970
+                  if line != lastSent || now - lastSentAt > 0.5 {
+                      send(line)
+                      lastSent = line; lastSentAt = now
+                  }
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/TSBLinkApp.swift' <<'__TSBLINK_EOF__'
           import SwiftUI
 
@@ -1159,138 +1245,6 @@ jobs:
           struct TSBLinkApp: App {
               var body: some Scene {
                   WindowGroup { ContentView() }
-              }
-          }
-          __TSBLINK_EOF__
-          mkdir -p 'ipad/Sources'
-          cat > 'ipad/Sources/TouchInput.swift' <<'__TSBLINK_EOF__'
-          import Foundation
-          import CoreGraphics
-
-          /// Where TSB's touch buttons are on the TV screen (0..1). Set once with "Setup buttons".
-          final class Layout: ObservableObject {
-              static let names = ["Joystick", "Camera", "M1", "1", "2", "3", "4", "Block", "Dash"]
-              static let help = [
-                  "Joystick": "where you'd put your thumb to walk (bottom left)",
-                  "Camera": "an EMPTY spot on the right half to drag the camera from (no buttons)",
-                  "M1": "the punch button",
-                  "1": "move 1 button", "2": "move 2 button", "3": "move 3 button (stomp)", "4": "move 4 button (counter)",
-                  "Block": "the block button",
-                  "Dash": "the dash button",
-              ]
-              @Published var points: [String: CGPoint] = [:]
-              @Published var turnScale: Double = 0.0008     // finger travel (part of screen width) per PC mouse count
-              @Published var stickReach: Double = 0.09      // how far up the thumb pushes the joystick (part of screen height)
-
-              init() {
-                  let d = UserDefaults.standard
-                  if let raw = d.dictionary(forKey: "layout") as? [String: [Double]] {
-                      for (k, v) in raw where v.count == 2 { points[k] = CGPoint(x: v[0], y: v[1]) }
-                  }
-                  if d.object(forKey: "turnScale") != nil { turnScale = d.double(forKey: "turnScale") }
-                  if d.object(forKey: "stickReach") != nil { stickReach = d.double(forKey: "stickReach") }
-              }
-
-              func save() {
-                  let d = UserDefaults.standard
-                  d.set(points.mapValues { [Double($0.x), Double($0.y)] }, forKey: "layout")
-                  d.set(turnScale, forKey: "turnScale")
-                  d.set(stickReach, forKey: "stickReach")
-              }
-
-              var missing: [String] { Layout.names.filter { points[$0] == nil } }
-          }
-
-          /// The brain's "keyboard and mouse" -> fingers on the TV.
-          /// Finger ids 900+ so they never clash with your own fingers on the iPad pad.
-          final class TouchInput: BotInput {
-              let send: (String) -> Void
-              var pts: [String: CGPoint] = [:]
-              var turnScale = 0.0008
-              var stickReach = 0.09
-              var acts: [String] = []                    // what it pressed this frame (shown on screen)
-
-              private let JOY = 901, BLOCK = 904
-              private var walking = false
-              private var blockHeld = false
-              private var camId = 902
-              private var camDown = false
-              private var camX = 0.0, camY = 0.0, camStartX = 0.0
-              private var lastTurn = 0.0
-
-              init(send: @escaping (String) -> Void) { self.send = send }
-
-              private func f(_ v: Double) -> String { String(format: "%.4f", min(max(v, 0), 1)) }
-              private func now() -> Double { Date().timeIntervalSince1970 }
-
-              func walk(_ on: Bool) {
-                  if on == walking { return }
-                  guard let j = pts["Joystick"] else { return }
-                  walking = on
-                  if on {
-                      send("D \(JOY) \(f(Double(j.x))) \(f(Double(j.y)))")
-                      send("M \(JOY) \(f(Double(j.x))) \(f(Double(j.y) - stickReach))")
-                      acts.append("walk")
-                  } else {
-                      send("U \(JOY)")
-                      acts.append("stop")
-                  }
-              }
-
-              func turn(_ counts: Double) {
-                  guard let c = pts["Camera"], abs(counts) >= 0.5 else { return }
-                  let dx = counts * turnScale
-                  if !camDown {
-                      camX = Double(c.x); camY = Double(c.y); camStartX = camX
-                      send("D \(camId) \(f(camX)) \(f(camY))")
-                      camDown = true
-                  }
-                  camX += dx
-                  if abs(camX - camStartX) > 0.22 || camX < 0.02 || camX > 0.98 {
-                      // finger ran out of room: lift it and put a new one down at the start spot
-                      send("U \(camId)")
-                      camId = camId == 902 ? 903 : 902
-                      camX = Double(c.x) + dx; camStartX = Double(c.x)
-                      send("D \(camId) \(f(Double(c.x))) \(f(camY))")
-                  }
-                  send("M \(camId) \(f(camX)) \(f(camY))")
-                  lastTurn = now()
-                  acts.append(String(format: "turn %+.0f", counts))
-              }
-
-              /// Call once per frame: lifts the camera finger when the brain stopped turning.
-              func frameDone() {
-                  if camDown && now() - lastTurn > 0.15 {
-                      send("U \(camId)")
-                      camDown = false
-                  }
-              }
-
-              func click() { tap("M1"); acts.append("M1") }
-
-              func key(_ k: String) {
-                  let name = k == "q" ? "Dash" : k
-                  tap(name)
-                  acts.append(k == "q" ? "DASH" : (k == "4" ? "COUNTER" : "move \(k)"))
-              }
-
-              func hold(_ k: String, _ on: Bool) {
-                  guard k == "f", let b = pts["Block"], on != blockHeld else { return }
-                  blockHeld = on
-                  if on { send("D \(BLOCK) \(f(Double(b.x))) \(f(Double(b.y)))"); acts.append("BLOCK") }
-                  else { send("U \(BLOCK)") }
-              }
-
-              func release() {
-                  if walking { send("U \(JOY)") }
-                  if blockHeld { send("U \(BLOCK)") }
-                  if camDown { send("U \(camId)") }
-                  walking = false; blockHeld = false; camDown = false
-              }
-
-              private func tap(_ name: String) {
-                  guard let p = pts[name] else { return }
-                  send("T \(f(Double(p.x))) \(f(Double(p.y)))")
               }
           }
           __TSBLINK_EOF__
