@@ -148,6 +148,8 @@ jobs:
               @Published var botLine = ""
               @Published var meBox: CGRect? = nil        // 0..1
               @Published var targetBox: CGRect? = nil
+              @Published var crowdBox: CGRect? = nil
+              @Published var uiLine = ""
               private var detector: Detector?
               private var busy = false
               private let q = DispatchQueue(label: "detect", qos: .userInitiated)
@@ -155,6 +157,11 @@ jobs:
               // fighting (only touched on q)
               var input: PadInput?
               private var fight: FightBrain?
+              private var saitama: SaitamaBot?
+              private var mode = "garou"
+              private var minCrowd = 3
+              private var ultMove = "random"
+              private let reader = ScreenReader()
               private var botOn = false
               private var lastLine = 0.0
               private let box = BlackBox()
@@ -178,19 +185,29 @@ jobs:
                       let i = PadInput(send: send)
                       self.input = i
                       self.fight = FightBrain(i)
+                      self.saitama = SaitamaBot(i)
                   }
               }
 
               func setBot(_ on: Bool, settings: BotSettings) {
                   let tf = settings.turnFull, mb = settings.moveButtons
+                  let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
                   q.async {
                       self.input?.turnFull = tf
                       self.input?.moveButtons = mb
-                      self.settingsMeta = ["turnFull": tf, "moveButtons": mb]
-                      if self.botOn && !on { self.input?.release(); self.fight?.reset() }
-                      if on && !self.botOn, let i = self.input { self.fight = FightBrain(i) }   // fresh start
+                      self.minCrowd = mc; self.ultMove = um
+                      self.saitama?.minCrowd = mc; self.saitama?.ultMove = um
+                      self.settingsMeta = ["turnFull": tf, "moveButtons": mb, "mode": md, "minCrowd": mc, "ultMove": um]
+                      if self.botOn && !on { self.input?.release(); self.fight?.reset(); self.saitama?.fight.reset() }
+                      if let i = self.input, (on && !self.botOn) || md != self.mode {      // fresh start
+                          if md != self.mode { i.release() }
+                          self.fight = FightBrain(i)
+                          let sb = SaitamaBot(i); sb.minCrowd = mc; sb.ultMove = um
+                          self.saitama = sb
+                      }
+                      self.mode = md
                       self.botOn = on
-                      if !on { DispatchQueue.main.async { self.botLine = ""; self.meBox = nil; self.targetBox = nil } }
+                      if !on { DispatchQueue.main.async { self.botLine = ""; self.meBox = nil; self.targetBox = nil; self.crowdBox = nil } }
                   }
               }
 
@@ -213,11 +230,26 @@ jobs:
                           "bot": self.botOn,
                       ]
                       for (k, v) in self.extra() { info[k] = v }
+                      let ui = self.reader.read(img)
+                      if let h = ui.hp { info["hp"] = r4(h) }
+                      if let u = ui.ult { info["ult"] = r4(u) }
+                      if let sl = ui.slots { info["slots"] = sl.map { $0 ? 1 : 0 } }
+                      if let sp = self.reader.hpSpot { info["hp_spot"] = [sp.y, sp.x0, sp.x1] }
+                      let uiLine = "hp " + (ui.hp.map { String(format: "%.0f%%", $0 * 100) } ?? (self.reader.hpSpot == nil ? "? (bar not found yet - get hit once)" : "full"))
+                          + "   ult " + (ui.ult.map { String(format: "%.0f%%", $0 * 100) } ?? "?")
+                          + "   moves " + (ui.slots.map { $0.enumerated().map { "\($0.offset + 1)" + ($0.element ? "x" : "ok") }.joined(separator: " ") } ?? "?")
+                      DispatchQueue.main.async { self.uiLine = uiLine }
                       defer { self.box.add(arrived, jpg, info) }
-                      guard self.botOn, let fb = self.fight, let inp = self.input else { return }
+                      guard self.botOn, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
                       let W = Double(img.width), H = Double(img.height)
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
-                      fb.step(boxes, W, H, Date().timeIntervalSince1970)
+                      let isSaitama = self.mode == "saitama"
+                      let fb = isSaitama ? sb.fight : fg
+                      if isSaitama { sb.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
+                      else { fg.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
+                      let bState = isSaitama ? sb.state : fb.state
+                      let bWhy = isSaitama ? sb.why : fb.why
+                      let crowd = isSaitama ? sb.crowdRect : nil
                       if let t = fb.seenTarget {
                           let unit = fb.seenMe?.h ?? ((fb.myH ?? 0.15) * H)
                           let mx = fb.seenMe?.cx ?? fb.spot[0] * W
@@ -226,24 +258,25 @@ jobs:
                       } else {
                           inp.setAim(nil)
                       }
-                      inp.frameDone(state: fb.state)
+                      inp.frameDone(state: bState)
                       let acts = inp.acts.joined(separator: " "); inp.acts = []
                       func rect(_ b: Box?) -> CGRect? { b.map { CGRect(x: $0.x1 / W, y: $0.y1 / H, width: $0.w / W, height: $0.h / H) } }
                       func arr(_ b: Box?) -> [Double]? { b.map { [r4($0.x1 / W), r4($0.y1 / H), r4($0.x2 / W), r4($0.y2 / H)] } }
-                      info["state"] = fb.state
-                      info["why"] = fb.why
+                      info["state"] = bState
+                      info["why"] = bWhy
+                      info["mode"] = self.mode
                       info["acts"] = acts
                       info["stick"] = inp.lastSent
                       if let m = arr(fb.seenMe) { info["me"] = m }
                       if let tg = arr(fb.seenTarget) { info["target"] = tg }
                       info["total_ms"] = Int((Date().timeIntervalSince1970 - arrived) * 1000)  // frame arrived -> buttons sent
                       let me = rect(fb.seenMe), tg = rect(fb.seenTarget)
-                      let line = "\(fb.state): \(fb.why)" + (acts.isEmpty ? "" : "   [\(acts)]")
+                      let line = "\(bState): \(bWhy)" + (acts.isEmpty ? "" : "   [\(acts)]")
                       let now = Date().timeIntervalSince1970
                       let show = now - self.lastLine > 0.25 || !acts.isEmpty
                       if show { self.lastLine = now }
                       DispatchQueue.main.async {
-                          self.meBox = me; self.targetBox = tg
+                          self.meBox = me; self.targetBox = tg; self.crowdBox = crowd
                           if show { self.botLine = line }
                       }
                   }
@@ -310,6 +343,26 @@ jobs:
                           Slider(value: Binding(get: { -log10(settings.turnFull) },
                                                 set: { settings.turnFull = pow(10, -$0); brain.setBot(bot, settings: settings) }),
                                  in: -2.4 ... -1.0).frame(maxWidth: 160)
+                          Picker("Mode", selection: Binding(get: { settings.mode }, set: { settings.mode = $0; brain.setBot(bot, settings: settings) })) {
+                              Text("Garou fighter").tag("garou")
+                              Text("Saitama ult grind").tag("saitama")
+                          }
+                          .pickerStyle(.menu).fixedSize()
+                          if settings.mode == "saitama" {
+                              Stepper("ult at \(settings.minCrowd)+ players", value: Binding(get: { settings.minCrowd },
+                                      set: { settings.minCrowd = $0; brain.setBot(bot, settings: settings) }), in: 1 ... 10)
+                                  .font(.caption).fixedSize()
+                              Picker("Ult move", selection: Binding(get: { settings.ultMove }, set: { settings.ultMove = $0; brain.setBot(bot, settings: settings) })) {
+                                  Text("Random").tag("random")
+                                  Text("Table Flip").tag("table")
+                                  Text("Serious Punch").tag("serious")
+                              }
+                              .pickerStyle(.menu).fixedSize()
+                          }
+                          Spacer()
+                      }
+                      HStack {
+                          Text("Buttons:").font(.caption)
                           ForEach(0..<4, id: \.self) { i in
                               Picker("\(i + 1)", selection: Binding(get: { settings.moveButtons[i] },
                                                                    set: { settings.moveButtons[i] = $0; brain.setBot(bot, settings: settings) })) {
@@ -321,6 +374,7 @@ jobs:
                       }
                       Text(brain.botLine.isEmpty ? link.tvMsg : brain.botLine + "   | TV: " + link.tvMsg)
                           .font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                      Text(brain.uiLine).font(.caption).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
                       Text(brain.info).font(.caption2).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
 
                       GeometryReader { geo in
@@ -339,6 +393,7 @@ jobs:
                                   }
                                   if let m = brain.meBox { box(m, fit, .blue, 3) }
                                   if let t = brain.targetBox { box(t, fit, .green, 3) }
+                                  if let c = brain.crowdBox { box(c, fit, .yellow, 3) }
                               }
                               if control && link.image != nil {
                                   TouchPad(send: { link.send($0) })
@@ -570,6 +625,11 @@ jobs:
           /// Port of the PC bot's Brain (tsb_bot.py). Decides what to press from the boxes of one frame.
           final class FightBrain {
               let inp: BotInput
+              // per character (Garou defaults = the PC bot)
+              var moves: [(String, Double)] = Cfg.MOVES      // M1 x3 then one of these
+              var counterOn = Cfg.COUNTER_ON
+              var stompKey: String? = Cfg.STOMP_KEY         // move for ragdolled enemies (nil = none)
+              var ui: UIRead? = nil
               var spot = [Cfg.SELF_SPOT.0, Cfg.SELF_SPOT.1]
               var myH: Double? = nil, myW: Double? = nil
               var feetY: Double? = nil
@@ -770,7 +830,24 @@ jobs:
                   }
               }
 
-              func moveReady(_ k: String, _ now: Double) -> Bool { now >= (ready[k] ?? 0) }
+              /// Off cooldown? Trusts the red fill on the hotbar once that reader has proven itself
+              /// (a slot turned red right after I pressed it); until then uses timers.
+              func moveReady(_ k: String, _ now: Double) -> Bool {
+                  let p = pressed[k] ?? -1e9
+                  if let sl = ui?.slots, let i = Int(k), i >= 1, i <= 4 {
+                      if sl[i - 1] {
+                          if now - p < 3.0 { readerOk = true }
+                          return false
+                      }
+                      if readerOk { return now - p > 1.2 }
+                  }
+                  return now >= (ready[k] ?? 0)
+              }
+
+              func slotRed(_ k: String) -> Bool {
+                  guard let sl = ui?.slots, let i = Int(k), i >= 1, i <= 4 else { return false }
+                  return sl[i - 1]
+              }
 
               func pressMove(_ k: String, _ cd: Double, _ now: Double) {
                   inp.key(k)
@@ -779,10 +856,11 @@ jobs:
               }
 
               // ---- one frame ----
-              func step(_ boxesIn: [Box], _ W: Double, _ H: Double, _ now: Double, hp: Double? = nil) {
+              func step(_ boxesIn: [Box], _ W: Double, _ H: Double, _ now: Double, ui u: UIRead? = nil) {
                   dt = min(0.1, now - (last ?? (now - 0.033)))
                   last = now
-                  health(hp, now)
+                  ui = u
+                  health(u?.hp, now)
                   if walking { walkedAt = now }
                   let boxes = boxesIn.filter { $0.conf >= Cfg.MIN_CONF && $0.h >= 0.03 * H }
                   let (me, others) = split(boxes, W, H)
@@ -809,13 +887,14 @@ jobs:
                   let closeEnemy = (t != nil && t!.h >= 0.5 * unit) || (t == nil && lastSeenClose && now - targetSeen < 1.5)
 
                   // getting combo'd: tap the counter
-                  if Cfg.COUNTER_ON && hit && closeEnemy && now >= counterReady && now - lastSpam >= Cfg.SPAM_EVERY {
+                  if counterOn && hit && closeEnemy && now >= counterReady && !slotRed(Cfg.COUNTER_KEY) && now - lastSpam >= Cfg.SPAM_EVERY {
                       inp.key(Cfg.COUNTER_KEY)
                       lastSpam = now
                       if spamStart == nil { spamStart = now }
                   }
-                  if let ss = spamStart, now - ss > Cfg.SPAM_TIME {
-                      counterReady = now + Cfg.COUNTER_CD
+                  if let ss = spamStart, slotRed(Cfg.COUNTER_KEY) || now - ss > Cfg.SPAM_TIME {
+                      let cameOut = slotRed(Cfg.COUNTER_KEY) || !readerOk
+                      counterReady = now + (cameOut ? Cfg.COUNTER_CD : 1.0)
                       spamStart = nil
                   }
 
@@ -846,7 +925,7 @@ jobs:
                   blockSet(false)
                   if Cfg.BLOCK_ON && now >= blockOk && now >= busyUntil && closeEnemy {
                       var w: String? = nil
-                      if hit && (now < counterReady || !Cfg.COUNTER_ON) {
+                      if hit && (now < counterReady || !counterOn) {
                           w = "getting hit, counter not ready - BLOCK"
                       } else if now - downUntil < 0.3 {
                           w = "just got up with the enemy next to me - BLOCK"
@@ -876,9 +955,9 @@ jobs:
                       let near = size >= 0.6 && abs(t.cx - mx) <= 1.0 * unit && -1.2 * unit <= dmid && dmid <= 0.9 * unit
                       state = "ENEMY DOWN"
                       aim(t.cx - mx, W, gain: 0.5)
-                      if near && moveReady(Cfg.STOMP_KEY, now) {
+                      if near, let sk = stompKey, moveReady(sk, now) {
                           walkTo(false)
-                          pressMove(Cfg.STOMP_KEY, 15.0, now)
+                          pressMove(sk, 15.0, now)
                           busyUntil = now + Cfg.MOVE_PAUSE
                           m1s = 0
                           why = "enemy ragdolled next to me - STOMP"
@@ -887,6 +966,7 @@ jobs:
                       let far = size < 0.5 || dfeet < -1.2 * unit
                       walkTo(far && abs(t.cx - W / 2) < Cfg.WALK_MAX_ANGLE * W)
                       why = far ? "enemy ragdolled - walking over (no punching it)" : "enemy ragdolled - waiting next to it, ready to block"
+                      if let h = hpHist.last { why += String(format: " | hp %.0f%%", h.1 * 100) }
                       return
                   }
 
@@ -932,8 +1012,8 @@ jobs:
                           if beside { why += " | it's beside me - turning to face it" }
                       }
                       if m1s >= Cfg.M1S_BEFORE_MOVE {
-                          for (k, cd) in Cfg.MOVES {
-                              if Cfg.ENEMY_DOWN_ON && k == Cfg.STOMP_KEY { continue }
+                          for (k, cd) in moves {
+                              if Cfg.ENEMY_DOWN_ON && k == stompKey { continue }
                               if moveReady(k, now) {
                                   pressMove(k, cd, now)
                                   busyUntil = now + Cfg.MOVE_PAUSE
@@ -1269,15 +1349,24 @@ jobs:
               static let buttonIndex = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10, "L3": 14]
               @Published var turnFull: Double { didSet { save() } }        // PC mouse counts per frame = right stick all the way
               @Published var moveButtons: [String] { didSet { save() } }  // moves 1..4 -> controller button
+              @Published var mode: String { didSet { save() } }           // "garou" / "saitama"
+              @Published var minCrowd: Int { didSet { save() } }
+              @Published var ultMove: String { didSet { save() } }        // "random" / "table" / "serious"
 
               init() {
                   let d = UserDefaults.standard
                   turnFull = d.object(forKey: "turnFull") != nil ? d.double(forKey: "turnFull") : 60
                   moveButtons = (d.array(forKey: "moveButtons") as? [String]) ?? ["L1", "L2", "R2", "R1"]
+                  mode = d.string(forKey: "mode") ?? "garou"
+                  minCrowd = d.object(forKey: "minCrowd") != nil ? d.integer(forKey: "minCrowd") : 3
+                  ultMove = d.string(forKey: "ultMove") ?? "random"
               }
               func save() {
                   UserDefaults.standard.set(turnFull, forKey: "turnFull")
                   UserDefaults.standard.set(moveButtons, forKey: "moveButtons")
+                  UserDefaults.standard.set(mode, forKey: "mode")
+                  UserDefaults.standard.set(minCrowd, forKey: "minCrowd")
+                  UserDefaults.standard.set(ultMove, forKey: "ultMove")
               }
           }
 
@@ -1312,6 +1401,7 @@ jobs:
 
               func key(_ k: String) {
                   if k == "q" { tap("Y"); acts.append("DASH"); return }
+                  if k == "ult" { send("K 17"); acts.append("ULT (DPAD UP)"); return }
                   if let i = Int(k), i >= 1, i <= 4 {
                       tap(moveButtons[i - 1])
                       acts.append(k == "4" ? "COUNTER" : "move \(k)")
@@ -1331,6 +1421,9 @@ jobs:
 
               func setAim(_ a: (Double, Double)?) { aim = a }
 
+              /// Set by the Saitama brain: left stick for this frame only (overrides walking).
+              var stickOverride: (Double, Double)? = nil
+
               private func tap(_ name: String) {
                   if let b = BotSettings.buttonIndex[name] { send("K \(b)") }
               }
@@ -1344,7 +1437,10 @@ jobs:
               /// Once per frame, after the brain: send both sticks.
               func frameDone(state: String) {
                   var lx = 0.0, ly = 0.0
-                  if walking {
+                  if let o = stickOverride {
+                      lx = o.0; ly = o.1
+                      stickOverride = nil
+                  } else if walking {
                       if let a = aim, a.1 > -0.3 || abs(a.0) > 0.3 {
                           let n = max(1e-6, (a.0 * a.0 + a.1 * a.1).squareRoot())
                           lx = a.0 / n; ly = -a.1 / n
@@ -1364,6 +1460,337 @@ jobs:
                       send(line)
                       lastSent = line; lastSentAt = now
                   }
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/SaitamaBot.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import CoreGraphics
+
+          /// Saitama (The Strongest Hero) ult grinder - for fun.
+          ///  * no ult yet: fights like the normal bot (M1 x3 then Normal Punch / Consecutive Punches / Uppercut,
+          ///    never Shove, no counter - Saitama has none) to fill the awakening bar
+          ///  * bar full and health OK: DPAD UP (Serious Mode)
+          ///  * in Serious Mode: stays OUT of fights, backs off, looks for the spot with the most players and
+          ///    Table Flips / Serious Punches it from far away
+          ///  * health really low in Serious Mode: uses it right away so the ult isn't wasted
+          final class SaitamaBot {
+              let fight: FightBrain
+              let inp: PadInput
+              var minCrowd = 3                  // fewest players in one area worth an ult move
+              var ultMove = "random"            // "table" / "serious" / "random"
+              var state = "SEEK", why = ""
+              var crowdRect: CGRect? = nil      // 0..1, for drawing
+
+              static let ULT_HP_OK = 0.45       // only go Serious with at least this much health
+              static let LOW_HP = 0.30          // Serious + below this (and sure of it) = use it NOW
+              static let TABLE_SLOT = "2", SERIOUS_SLOT = "3"   // Serious Mode: 1 Death Counter, 2 Table Flip, 3 Serious Punch, 4 Omni
+
+              private var ultActive = false
+              private var ultPressedAt = -1e9
+              private var ultTries: [Double] = []
+              private var readySince: Double? = nil
+              private var lowSince: Double? = nil
+              private var chosen = "serious"
+              private var fireAt: Double? = nil        // facing forward until then, then press
+              private var seekDir = 1.0
+              private var last: Double? = nil
+
+              init(_ inp: PadInput) {
+                  self.inp = inp
+                  fight = FightBrain(inp)
+                  fight.moves = [("1", 10.0), ("2", 14.0), ("4", 12.0)]   // Normal Punch, Consecutive Punches, Uppercut (no Shove)
+                  fight.counterOn = false
+                  fight.stompKey = nil
+              }
+
+              var hp: Double { fight.hpHist.last?.1 ?? 1.0 }
+
+              func step(_ boxes: [Box], _ W: Double, _ H: Double, _ now: Double, ui: UIRead) {
+                  let dt = min(0.1, now - (last ?? (now - 0.033)))
+                  last = now
+                  let ult = ui.ult ?? 0
+                  crowdRect = nil
+
+                  if !ultActive {
+                      readySince = ult >= 0.95 ? (readySince ?? now) : nil
+                      let ready = readySince != nil && now - readySince! >= 0.5
+                      ultTries = ultTries.filter { now - $0 < 60 }
+                      if ready && hp >= SaitamaBot.ULT_HP_OK && now >= fight.busyUntil && !fight.blocking
+                          && ultTries.count < 3 && now - ultPressedAt > 5 {
+                          fight.walkTo(false)
+                          inp.key("ult")
+                          ultPressedAt = now
+                          ultTries.append(now)
+                          ultActive = true
+                          chosen = ultMove == "random" ? (Bool.random() ? "table" : "serious") : ultMove
+                          fireAt = nil
+                          state = "SERIOUS"
+                          why = String(format: "ult full, hp %.0f%% - SERIOUS MODE (will use %@)", hp * 100, chosen == "table" ? "Table Flip" : "Serious Punch")
+                          return
+                      }
+                      fight.step(boxes, W, H, now, ui: ui)
+                      state = fight.state
+                      why = fight.why + String(format: " | ult %.0f%%", ult * 100)
+                      if ready && hp < SaitamaBot.ULT_HP_OK { why += " (full - waiting for more hp)" }
+                      return
+                  }
+
+                  // ---------------- Serious Mode ----------------
+                  fight.ui = ui
+                  fight.health(ui.hp, now)
+                  fight.dt = dt
+                  fight.last = now
+                  let wait = now - ultPressedAt
+                  if wait < 2.5 {
+                      state = "SERIOUS"; why = "turning serious..."
+                      inp.stickOverride = (0, 0)
+                      return
+                  }
+                  if wait > 4.0 && wait < 4.6 && ult >= 0.95 && fireAt == nil {
+                      ultActive = false                            // bar still full: it didn't come out (stunned) - try again later
+                      state = "SERIOUS"; why = "Serious Mode didn't start - will try again"
+                      return
+                  }
+
+                  let filtered = boxes.filter { $0.conf >= Cfg.MIN_CONF && $0.h >= 0.03 * H }
+                  let (me, others) = fight.split(filtered, W, H)
+                  fight.seenMe = me
+                  let unit = me?.h ?? ((fight.myH ?? 0.15) * H)
+                  let mx = me?.cx ?? fight.spot[0] * W
+
+                  // the area with the most players (they can be spread out - same direction from me)
+                  var best: [Box] = []
+                  for o in others {
+                      let grp = others.filter { abs($0.cx - o.cx) < 0.13 * W }
+                      if grp.count > best.count || (grp.count == best.count && grp.map { $0.h }.reduce(0, +) > best.map { $0.h }.reduce(0, +)) {
+                          best = grp
+                      }
+                  }
+                  if !best.isEmpty {
+                      crowdRect = CGRect(x: best.map { $0.x1 }.min()! / W, y: best.map { $0.y1 }.min()! / H,
+                                         width: (best.map { $0.x2 }.max()! - best.map { $0.x1 }.min()!) / W,
+                                         height: (best.map { $0.y2 }.max()! - best.map { $0.y1 }.min()!) / H)
+                  }
+                  let centre = best.isEmpty ? W / 2 : best.map { $0.cx }.reduce(0, +) / Double(best.count)
+                  let sizes = best.map { $0.h / unit }.sorted()
+                  let size = sizes.isEmpty ? 0 : sizes[sizes.count / 2]
+                  fight.seenTarget = best.max(by: { $0.h < $1.h })
+
+                  lowSince = hp < SaitamaBot.LOW_HP ? (lowSince ?? now) : nil
+                  let low = lowSince != nil && now - lowSince! >= 0.4
+                  let name = chosen == "table" ? "TABLE FLIP" : "SERIOUS PUNCH"
+                  let slot = chosen == "table" ? SaitamaBot.TABLE_SLOT : SaitamaBot.SERIOUS_SLOT
+
+                  // already lined up: face forward a moment, then fire
+                  if let fa = fireAt {
+                      if now >= fa {
+                          inp.key(slot)
+                          inp.stickOverride = (0, 0)
+                          ultActive = false
+                          fireAt = nil
+                          state = "ULT"
+                          why = "\(name)!"
+                          return
+                      }
+                      inp.stickOverride = (0, -1)
+                      state = "ULT"; why = "facing it... \(name)"
+                      return
+                  }
+
+                  if low {
+                      if !best.isEmpty { fight.aim(centre - W / 2, W, gain: 1.0) }
+                      fireAt = now + 0.3
+                      state = "ULT"
+                      why = String(format: "hp %.0f%% - using it before I die: %@", hp * 100, name)
+                      return
+                  }
+
+                  let minSize = chosen == "table" ? 0.22 : 0.12      // Serious Punch reaches further
+                  if best.count >= minCrowd {
+                      let err = centre - W / 2
+                      fight.aim(err, W, gain: 0.8)
+                      state = "AIM"
+                      if size > 0.75 {
+                          inp.stickOverride = (0, 1)
+                          why = "\(best.count) players but too close - backing off"
+                      } else if size < minSize && abs(err) < 0.1 * W {
+                          inp.stickOverride = (0, -0.6)
+                          why = String(format: "%d players, a bit too far (%.2f) - stepping closer", best.count, size)
+                      } else if abs(err) < 0.05 * W {
+                          fireAt = now + 0.3
+                          inp.stickOverride = (0, -1)
+                          why = "\(best.count) players lined up - \(name)"
+                      } else {
+                          inp.stickOverride = (0, 0)
+                          why = "\(best.count) players over there - turning to them"
+                      }
+                      return
+                  }
+
+                  // not enough players in one spot: stay out of fights and keep looking
+                  let close = others.filter { $0.h >= 0.5 * unit && abs($0.cx - mx) < 2.5 * unit }
+                  if let c = close.max(by: { $0.h < $1.h }) {
+                      let side: Double = c.cx >= mx ? -0.6 : 0.6
+                      inp.stickOverride = (side, 1)
+                      state = "AVOID"
+                      why = String(format: "Serious - someone close, backing away (best spot: %d players, need %d) | hp %.0f%%", best.count, minCrowd, hp * 100)
+                      return
+                  }
+                  inp.stickOverride = (0, 0)
+                  if let b = best.first, !best.isEmpty { seekDir = b.cx >= W / 2 ? 1 : -1 }
+                  inp.turn(seekDir * 300 * dt)
+                  state = "LOOK"
+                  why = "Serious - looking for \(minCrowd)+ players in one spot (best: \(best.count)) | hp \(Int(hp * 100))%"
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/Screen.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import CoreGraphics
+
+          /// What the bot reads off the TV picture (besides the boxes).
+          struct UIRead {
+              var hp: Double? = nil        // my health 0..1 (nil = bar not found / hidden = full)
+              var slots: [Bool]? = nil     // move slots 1-4 showing the red cooldown fill
+              var ult: Double? = nil       // awakening (ult) bar 0..1
+          }
+
+          /// Reads health, move cooldowns and the ult bar from the TV picture (TSB's controller layout).
+          final class ScreenReader {
+              private var buf = [UInt8]()
+              private var W = 0, H = 0
+              // health bar: found by searching the top-right, then locked in place
+              private var hpCand: [(Int, Int, Int)] = []
+              private(set) var hpSpot: (y: Int, x0: Int, x1: Int)? = nil
+              private var hpMiss = 0
+
+              func read(_ img: CGImage) -> UIRead {
+                  W = img.width; H = img.height
+                  if buf.count != W * H * 4 { buf = [UInt8](repeating: 0, count: W * H * 4) }
+                  buf.withUnsafeMutableBytes { p in
+                      guard let ctx = CGContext(data: p.baseAddress, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4,
+                                                space: CGColorSpaceCreateDeviceRGB(),
+                                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+                      ctx.draw(img, in: CGRect(x: 0, y: 0, width: W, height: H))
+                  }
+                  return UIRead(hp: health(), slots: hotbar(), ult: ultBar())
+              }
+
+              @inline(__always) private func px(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+                  let i = (y * W + x) * 4
+                  return (Int(buf[i]), Int(buf[i + 1]), Int(buf[i + 2]))
+              }
+
+              private func redFill(_ x0: Int, _ x1: Int, _ y0: Int, _ y1: Int) -> Double {
+                  var n = 0, red = 0
+                  var y = max(0, y0)
+                  while y < min(H, y1) {
+                      var x = max(0, x0)
+                      while x < min(W, x1) {
+                          let (r, g, b) = px(x, y)
+                          if r > 90 && r - g > 30 && r - b > 30 { red += 1 }
+                          n += 1; x += 1
+                      }
+                      y += 1
+                  }
+                  return n > 0 ? Double(red) / Double(n) : 0
+              }
+
+              /// The 4 move slots under the ult bar (same layout as PC, scaled to the TV picture).
+              func hotbar() -> [Bool]? {
+                  let sc = Double(H) / 720.0
+                  let slot = 60 * sc, pitch = 67.3 * sc
+                  let y1 = Int(Double(H) - 5 * sc), y0 = Int(Double(y1) - slot * 0.55)   // lower half: below the key labels
+                  let left = Double(W) / 2 - (2 * pitch - (pitch - slot) / 2)
+                  let pad = 5 * sc
+                  if redFill(Int(left - pitch), Int(left - pad), y0, y1) > 0.07 { return nil }      // whole screen tinted red
+                  return (0..<4).map { i in
+                      redFill(Int(left + Double(i) * pitch + pad), Int(left + Double(i) * pitch + slot - pad), y0, y1) >= 0.07
+                  }
+              }
+
+              /// The red awakening bar above the slots. 1 = full.
+              func ultBar() -> Double? {
+                  let x0 = Int(0.352 * Double(W)), x1 = Int(0.648 * Double(W))
+                  let y0 = Int(0.864 * Double(H)), y1 = Int(0.884 * Double(H))
+                  if x1 <= x0 || y1 <= y0 { return nil }
+                  var cols = 0, redCols = 0
+                  for x in x0..<x1 {
+                      var red = 0
+                      for y in y0..<y1 {
+                          let (r, g, b) = px(x, y)
+                          if r > 105 && r - g > 45 && r - b > 45 { red += 1 }
+                      }
+                      cols += 1
+                      if Double(red) >= 0.3 * Double(y1 - y0) { redCols += 1 }
+                  }
+                  return cols > 0 ? Double(redCols) / Double(cols) : nil
+              }
+
+              /// Health bar (top right, only shown once hurt): coloured fill + grey rest.
+              func health() -> Double? {
+                  if let s = hpSpot {
+                      var best: Double? = nil
+                      for dy in -1...1 {
+                          if let f = barFill(s.y + dy, s.x0, s.x1) { best = max(best ?? 0, f) }
+                      }
+                      if best == nil { hpMiss += 1 } else { hpMiss = 0 }
+                      if hpMiss > 600 { hpSpot = nil; hpMiss = 0 }        // ~30 s never seen: search again
+                      return best
+                  }
+                  // search: longest run of (coloured | bar-grey) in the top-right, starting coloured
+                  var bestRun: (Int, Int, Int)? = nil
+                  let yEnd = Int(0.13 * Double(H)), xStart = Int(0.55 * Double(W))
+                  let minLen = Int(0.04 * Double(W))
+                  for y in stride(from: 2, to: yEnd, by: 1) {
+                      var x = xStart
+                      while x < W {
+                          if !isCol(x, y) { x += 1; continue }
+                          let s = x
+                          var sawGrey = false
+                          while x < W && (isCol(x, y) || isGrey(x, y)) { if isGrey(x, y) { sawGrey = true }; x += 1 }
+                          let len = x - s
+                          if len >= minLen && (sawGrey || len >= minLen) && len > (bestRun.map { $0.2 - $0.1 } ?? 0) {
+                              bestRun = (y, s, x)
+                          }
+                      }
+                  }
+                  guard let b = bestRun else { return nil }
+                  hpCand = hpCand.filter { abs($0.0 - b.0) <= 3 && abs($0.1 - b.1) <= 4 } + [b]
+                  if hpCand.count >= 6 {
+                      let ys = hpCand.map { $0.0 }.sorted(), x0s = hpCand.map { $0.1 }.sorted(), x1s = hpCand.map { $0.2 }.sorted()
+                      hpSpot = (ys[ys.count / 2], x0s[x0s.count / 2], x1s.max()!)
+                      hpCand = []
+                  }
+                  return nil     // not trusted until locked
+              }
+
+              private func isCol(_ x: Int, _ y: Int) -> Bool {
+                  let (r, g, b) = px(x, y)
+                  let mx = max(r, g, b), mn = min(r, g, b)
+                  return mx > 110 && (mx - mn) * 255 > 110 * mx
+              }
+              private func isGrey(_ x: Int, _ y: Int) -> Bool {
+                  let (r, g, b) = px(x, y)
+                  return abs(r - 85) < 18 && abs(g - 86) < 18 && abs(b - 95) < 18
+              }
+
+              private func barFill(_ y: Int, _ x0: Int, _ x1: Int) -> Double? {
+                  guard y >= 0, y < H, x1 > x0 else { return nil }
+                  var col = 0, grey = 0, fill = 0
+                  let n = x1 - x0
+                  var ended = false
+                  for i in 0..<n {
+                      let x = x0 + i
+                      if x >= W { break }
+                      if isCol(x, y) { col += 1; if !ended { fill = i + 1 } }
+                      else if isGrey(x, y) { grey += 1; ended = true }
+                  }
+                  if Double(col + grey) < 0.8 * Double(n) { return nil }
+                  return Double(fill) / Double(n)
               }
           }
           __TSBLINK_EOF__
