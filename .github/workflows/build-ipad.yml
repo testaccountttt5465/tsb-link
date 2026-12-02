@@ -584,6 +584,27 @@ jobs:
               private var tuneOn = false, trainOn = false
               private var baseParams = Params()
               private var ngTapped = 0.0
+              private var ngSeq = BotSettings.ngDefault
+              private var seqUntil = 0.0
+              static let padKeys: [String: Int] = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10,
+                                                   "SEL": 11, "BACK": 11, "START": 12, "U": 17, "R": 18, "D": 19, "L": 20]
+
+              /// Press the NEW GAME button sequence on the controller, 0.3 s apart. Bot inputs pause meanwhile,
+              /// and B (attack) stays off for 10 s after.
+              func pressNewGame(_ seqText: String? = nil) {
+                  q.async {
+                      guard let inp = self.input else { return }
+                      let keys = (seqText ?? self.ngSeq).uppercased().split(separator: " ").compactMap { Brain.padKeys[String($0)] }
+                      let now = Date().timeIntervalSince1970
+                      let gap = 0.3
+                      self.seqUntil = now + 0.3 + gap * Double(keys.count) + 0.3
+                      inp.release()
+                      inp.noBUntil = self.seqUntil + 10
+                      for (i, k) in keys.enumerated() {
+                          self.q.asyncAfter(deadline: .now() + 0.3 + gap * Double(i)) { inp.send("K \(k)") }
+                      }
+                  }
+              }
               private let ngFinder = NewGameFinder()
               private var botOn = false
               private var lastLine = 0.0
@@ -617,8 +638,9 @@ jobs:
               func setBot(_ on: Bool, settings: BotSettings) {
                   let tf = settings.turnFull, mb = settings.moveButtons
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
-                  let tOn = settings.tuneOn, rOn = settings.trainOn
+                  let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq
                   q.async {
+                      self.ngSeq = ns
                       self.baseParams.turnFull = tf
                       if tOn && !self.tuneOn { self.tuner.start(from: self.baseParams) }
                       self.tuneOn = tOn
@@ -677,23 +699,27 @@ jobs:
                       let uiLine = "hp " + (ui.hp.map { String(format: "%.0f%%", $0 * 100) } ?? (self.reader.hpSpot == nil ? "? (bar not found yet - get hit once)" : "full"))
                           + "   ult " + (ui.ult.map { String(format: "%.0f%%", $0 * 100) } ?? "?")
                           + "   moves " + (ui.slots.map { $0.enumerated().map { "\($0.offset + 1)" + ($0.element ? "x" : "ok") }.joined(separator: " ") } ?? "?")
-                      DispatchQueue.main.async { self.uiLine = uiLine }
+                      self.ngFinder.check(img, now: Date().timeIntervalSince1970)
+                      let ngSeen = self.ngFinder.button != nil
+                      let uiLine2 = uiLine + (ngSeen ? "   NEW GAME: SEEN" : "   NEW GAME: no")
+                      DispatchQueue.main.async { self.uiLine = uiLine2 }
                       defer { self.box.add(arrived, jpg, info) }
                       if !self.botOn { self.stats.pause(); self.tuner.pause() }
                       guard self.botOn, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
                       let nowNG = Date().timeIntervalSince1970
+                      if nowNG < self.seqUntil { info["state"] = "NEW GAME"; return }     // pressing the menu buttons
                       let W = Double(img.width), H = Double(img.height)
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
                       self.curImg = img
-                      // round over: tap NEW GAME (touch on the TV), then no attack button for 10 s
-                      self.ngFinder.check(img, now: nowNG)
-                      if let pt = self.ngFinder.button, nowNG - self.ngTapped > 3 {
+                      // round over: NEW GAME read on screen -> press the controller sequence, then no B for 10 s
+                      if ngSeen, nowNG - self.ngTapped > 8 {
                           self.ngTapped = nowNG
                           self.ngFinder.tapped()
-                          inp.send(String(format: "T %.4f %.4f", Double(pt.x), Double(pt.y)))
-                          inp.noBUntil = nowNG + 10
-                          inp.acts.append("TAP NEW GAME")
-                          info["new_game"] = [Double(pt.x), Double(pt.y)]
+                          self.pressNewGame()
+                          info["new_game"] = 1
+                          let sq = self.ngSeq
+                          DispatchQueue.main.async { self.botLine = "NEW GAME seen - pressing " + sq }
+                          return
                       }
                       let prm = self.tuneOn ? self.tuner.current : self.baseParams
                       fg.p = prm; sb.fight.p = prm; inp.turnFull = prm.turnFull
@@ -880,6 +906,17 @@ jobs:
                               }
                               .pickerStyle(.menu).fixedSize()
                           }
+                          Spacer()
+                      }
+                      HStack {
+                          Text("NEW GAME buttons:").font(.caption)
+                          TextField(BotSettings.ngDefault, text: Binding(get: { settings.ngSeq },
+                                    set: { settings.ngSeq = $0; brain.setBot(bot, settings: settings) }))
+                              .font(.caption.monospaced()).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                              .frame(maxWidth: 220)
+                          Button("Test") { brain.pressNewGame(settings.ngSeq) }.font(.caption)
+                          Button("Reset") { settings.ngSeq = BotSettings.ngDefault; brain.setBot(bot, settings: settings) }.font(.caption)
+                          Text("A B X Y SEL START U D L R").font(.caption2).foregroundColor(.secondary)
                           Spacer()
                       }
                       Text(brain.botLine.isEmpty ? link.tvMsg : brain.botLine + "   | TV: " + link.tvMsg)
@@ -2135,6 +2172,8 @@ jobs:
               @Published var ultMove: String { didSet { save() } }        // "random" / "table" / "serious"
               @Published var tuneOn: Bool { didSet { save() } }
               @Published var trainOn: Bool { didSet { save() } }
+              @Published var ngSeq: String { didSet { save() } }          // buttons pressed when NEW GAME shows
+              static let ngDefault = "SEL D A D U D A"
 
               init() {
                   let d = UserDefaults.standard
@@ -2145,6 +2184,7 @@ jobs:
                   ultMove = d.string(forKey: "ultMove") ?? "random"
                   tuneOn = d.bool(forKey: "tuneOn")
                   trainOn = d.bool(forKey: "trainOn")
+                  ngSeq = d.string(forKey: "ngSeq") ?? BotSettings.ngDefault
               }
               func save() {
                   UserDefaults.standard.set(turnFull, forKey: "turnFull")
@@ -2154,6 +2194,7 @@ jobs:
                   UserDefaults.standard.set(ultMove, forKey: "ultMove")
                   UserDefaults.standard.set(tuneOn, forKey: "tuneOn")
                   UserDefaults.standard.set(trainOn, forKey: "trainOn")
+                  UserDefaults.standard.set(ngSeq, forKey: "ngSeq")
               }
           }
 
