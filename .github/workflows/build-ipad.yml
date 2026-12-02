@@ -583,6 +583,7 @@ jobs:
               private let trec = TrainRecorder()
               private var tuneOn = false, trainOn = false
               private var baseParams = Params()
+              private var ngChecked = 0.0, ngTapped = 0.0, ngSeen = 0
               private var botOn = false
               private var lastLine = 0.0
               private let box = BlackBox()
@@ -679,9 +680,26 @@ jobs:
                       defer { self.box.add(arrived, jpg, info) }
                       if !self.botOn { self.stats.pause(); self.tuner.pause() }
                       guard self.botOn, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
+                      let nowNG = Date().timeIntervalSince1970
                       let W = Double(img.width), H = Double(img.height)
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
                       self.curImg = img
+                      // round over: tap NEW GAME (touch on the TV), then no attack button for 10 s
+                      if nowNG - self.ngChecked > 0.5 {
+                          self.ngChecked = nowNG
+                          if let pt = self.reader.newGameButton() {
+                              self.ngSeen += 1
+                              if self.ngSeen >= 2 && nowNG - self.ngTapped > 3 {
+                                  self.ngTapped = nowNG
+                                  inp.send(String(format: "T %.4f %.4f", Double(pt.x), Double(pt.y)))
+                                  inp.noBUntil = nowNG + 10
+                                  inp.acts.append("TAP NEW GAME")
+                                  info["new_game"] = [Double(pt.x), Double(pt.y)]
+                              }
+                          } else {
+                              self.ngSeen = 0
+                          }
+                      }
                       let prm = self.tuneOn ? self.tuner.current : self.baseParams
                       fg.p = prm; sb.fight.p = prm; inp.turnFull = prm.turnFull
                       let isSaitama = self.mode == "saitama"
@@ -2171,7 +2189,11 @@ jobs:
                   turned = true
               }
 
-              func click() { tap("B"); acts.append("M1") }
+              var noBUntil = 0.0                       // after tapping NEW GAME: no B (attack) for a while
+              func click() {
+                  if Date().timeIntervalSince1970 < noBUntil { return }
+                  tap("B"); acts.append("M1")
+              }
 
               func key(_ k: String) {
                   if k == "q" { tap("Y"); acts.append("DASH"); return }
@@ -2509,6 +2531,50 @@ jobs:
                       y += 1
                   }
                   return n > 0 ? Double(red) / Double(n) : 0
+              }
+
+              /// The ranked/duel "NEW GAME" button (dark navy, with "MAIN GAME" right under it) after a round.
+              /// Returns its centre (0..1 of the screen) or nil. Needs read() to have run on this frame.
+              func newGameButton() -> CGPoint? {
+                  let st = 4
+                  let gw = W / st, gh = H / st
+                  if gw < 10 || gh < 10 { return nil }
+                  var m = [Bool](repeating: false, count: gw * gh)
+                  let y0 = Int(0.45 * Double(gh)), x0 = Int(0.25 * Double(gw)), x1 = Int(0.75 * Double(gw))
+                  for gy in y0..<gh {
+                      for gx in x0..<x1 {
+                          let (r, g, b) = px(gx * st, gy * st)
+                          m[gy * gw + gx] = abs(r - 14) < 10 && abs(g - 23) < 10 && abs(b - 42) < 12
+                      }
+                  }
+                  // connected blobs -> button-sized, mostly-solid rectangles
+                  var seen = [Bool](repeating: false, count: gw * gh)
+                  var rects: [(cx: Double, cy: Double, w: Double, h: Double)] = []
+                  for start in 0..<(gw * gh) where m[start] && !seen[start] {
+                      var stack = [start]; seen[start] = true
+                      var mnx = gw, mxx = 0, mny = gh, mxy = 0, cnt = 0
+                      while let i = stack.popLast() {
+                          let x = i % gw, y = i / gw
+                          cnt += 1
+                          mnx = min(mnx, x); mxx = max(mxx, x); mny = min(mny, y); mxy = max(mxy, y)
+                          for j in [i - 1, i + 1, i - gw, i + gw] where j >= 0 && j < gw * gh && m[j] && !seen[j] {
+                              if (j == i - 1 && x == 0) || (j == i + 1 && x == gw - 1) { continue }
+                              seen[j] = true; stack.append(j)
+                          }
+                      }
+                      let w = Double(mxx - mnx + 1) / Double(gw), h = Double(mxy - mny + 1) / Double(gh)
+                      let fill = Double(cnt) / Double((mxx - mnx + 1) * (mxy - mny + 1))
+                      if w >= 0.07 && w <= 0.28 && h >= 0.022 && h <= 0.09 && fill >= 0.55 {
+                          rects.append((Double(mnx + mxx + 1) / 2 / Double(gw), Double(mny + mxy + 1) / 2 / Double(gh), w, h))
+                      }
+                  }
+                  // NEW GAME = the wider button with the narrower MAIN GAME button right below it
+                  for a in rects {
+                      for b in rects where b.cy > a.cy && b.cy - a.cy < 0.08 && abs(b.cx - a.cx) < 0.03 && b.w < a.w {
+                          return CGPoint(x: a.cx, y: a.cy)
+                      }
+                  }
+                  return nil
               }
 
               /// The 4 move slots under the ult bar (same layout as PC, scaled to the TV picture).
