@@ -181,6 +181,292 @@ jobs:
           }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/AutoTune.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import CoreGraphics
+          import UIKit
+
+          /// Self-tuning while the bot plays: tries small changes to its settings, scores each try with the
+          /// scoreboard (damage dealt vs damage taken, per minute of actual fighting), keeps what scores better.
+          /// Slow on purpose: one fight can be lucky, so every setting is judged over minutes, and the
+          /// current best is re-checked now and then (opponents change).
+          final class AutoTune {
+              static let WINDOW = 120.0              // seconds of real fighting per test
+              private(set) var best = Params()
+              private(set) var bestScores: [Double] = []
+              private(set) var cand: Params? = nil
+              private(set) var candScores: [Double] = []
+              private(set) var trial = 0
+              private(set) var changed: [String] = []
+              private(set) var history: [String] = []
+
+              // current window
+              private var fight = 0.0, measurable = 0.0
+              private var dealt = 0.0, taken = 0.0, deaths = 0
+              private var hpBuf: [Double] = [], ultBuf: [Double] = []
+              private var hpPrev: Double? = nil, ultHigh: Double? = nil, dead = false, last: Double? = nil
+
+              var current: Params { cand ?? best }
+
+              init() { load() }
+
+              func start(from p: Params) {
+                  if bestScores.isEmpty && cand == nil { best = p; save() }
+              }
+
+              func reset(to p: Params) {
+                  best = p; bestScores = []; cand = nil; candScores = []; trial = 0; changed = []; history = []
+                  newWindow(); save()
+              }
+
+              func importParams(_ p: Params) {
+                  best = p; bestScores = []; cand = nil; candScores = []; changed = []
+                  history.append("imported settings")
+                  newWindow(); save()
+              }
+
+              private func newWindow() {
+                  fight = 0; measurable = 0; dealt = 0; taken = 0; deaths = 0
+                  hpBuf = []; ultBuf = []; hpPrev = nil; ultHigh = nil; dead = false; last = nil
+              }
+
+              func pause() { last = nil }
+
+              private func med(_ b: inout [Double], _ v: Double?) -> Double? {
+                  if let v = v { b.append(v); if b.count > 5 { b.removeFirst() } }
+                  if b.isEmpty { return nil }
+                  let s = b.sorted(); return s[s.count / 2]
+              }
+
+              /// Every frame while the bot is on. fighting = an enemy is around (not just wandering).
+              func update(_ now: Double, hp: Double?, ult: Double?, fighting: Bool) {
+                  guard let l = last else { last = now; return }
+                  last = now
+                  let dt = min(0.2, now - l)
+                  if !fighting { return }
+                  fight += dt
+                  let h = med(&hpBuf, hp) ?? 1.0
+                  if let p = hpPrev { let d = p - h; if d > 0.004 && d < 0.5 { taken += d } }
+                  if h <= 0.02 && !dead { dead = true; deaths += 1 }
+                  if h > 0.5 { dead = false }
+                  hpPrev = h
+                  if let u = med(&ultBuf, ult), u < 0.97 {
+                      if let hw = ultHigh, u < hw - 0.05 {
+                          ultHigh = u                            // bar went down (Rampage / used): follow it
+                      } else {
+                          measurable += dt
+                          if ultHigh == nil { ultHigh = u }
+                          else if u - ultHigh! > 0.003 && u - ultHigh! < 0.1 { dealt += u - ultHigh!; ultHigh = u }
+                      }
+                  }
+                  if fight >= AutoTune.WINDOW { finishWindow() }
+              }
+
+              var progress: String {
+                  let who = cand == nil ? "checking current best" : "testing " + changed.joined(separator: ", ")
+                  return String(format: "auto-tune #%d: %@ - %.0f/%.0f s", trial, who, fight, AutoTune.WINDOW)
+              }
+
+              var bestLine: String {
+                  guard !bestScores.isEmpty else { return "best: not scored yet" }
+                  return String(format: "best score %.1f (%d tests)", mean(bestScores), bestScores.count)
+              }
+
+              private func mean(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.reduce(0, +) / Double(v.count) }
+              private func sd(_ v: [Double]) -> Double {
+                  if v.count < 2 { return 15 }
+                  let m = mean(v); return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count - 1)).squareRoot()
+              }
+
+              private func finishWindow() {
+                  let mins = fight / 60
+                  // damage dealt can only be measured while the ult bar is readable and not full
+                  guard measurable >= 0.4 * fight else {
+                      history.append("test #\(trial) skipped (ult bar full/unreadable most of the time)")
+                      newWindow(); save(); return
+                  }
+                  let score = dealt * 100 / max(measurable / 60, 0.1) - 0.7 * taken * 100 / max(mins, 0.1) - 25 * Double(deaths)
+                  newWindow()
+                  if cand == nil {
+                      bestScores = Array((bestScores + [score]).suffix(6))
+                      history.append(String(format: "current best scored %.1f", score))
+                      if bestScores.count >= 2 { propose() }
+                  } else {
+                      candScores.append(score)
+                      let bm = mean(bestScores)
+                      if candScores.count == 1 && score < bm - 0.5 * sd(bestScores) {
+                          history.append(String(format: "#%d %@: %.1f vs best %.1f - worse, dropped", trial, changed.joined(separator: ","), score, bm))
+                          cand = nil; candScores = []
+                          afterTrial()
+                      } else if candScores.count >= 2 {
+                          let cm = mean(candScores)
+                          if cm > bm {
+                              history.append(String(format: "#%d %@: %.1f vs best %.1f - BETTER, kept", trial, changed.joined(separator: ","), cm, bm))
+                              best = cand!; bestScores = candScores
+                          } else {
+                              history.append(String(format: "#%d %@: %.1f vs best %.1f - not better, dropped", trial, changed.joined(separator: ","), cm, bm))
+                          }
+                          cand = nil; candScores = []
+                          afterTrial()
+                      }
+                  }
+                  if history.count > 200 { history.removeFirst(history.count - 200) }
+                  save()
+              }
+
+              private func afterTrial() {
+                  // every 5th test re-check the current best first (opponents and servers change)
+                  if trial % 5 == 0 { return }
+                  propose()
+              }
+
+              private func gauss() -> Double {
+                  let u1 = max(1e-9, Double.random(in: 0..<1)), u2 = Double.random(in: 0..<1)
+                  return (-2 * log(u1)).squareRoot() * cos(2 * .pi * u2)
+              }
+
+              private func propose() {
+                  trial += 1
+                  var c = best
+                  let keys = Params.keys.shuffled().prefix(2)
+                  changed = []
+                  for k in keys {
+                      let r = Params.ranges[k]!
+                      let old = c[k]
+                      c[k] = old + gauss() * 0.18 * (r.1 - r.0)
+                      changed.append(String(format: "%@ %.2f→%.2f", k, old, c[k]))
+                  }
+                  cand = c; candScores = []
+              }
+
+              // ---- saving / export ----
+              private struct State: Codable { var best: Params; var bestScores: [Double]; var cand: Params?; var candScores: [Double]; var trial: Int; var changed: [String]; var history: [String] }
+
+              private func save() {
+                  let st = State(best: best, bestScores: bestScores, cand: cand, candScores: candScores, trial: trial, changed: changed, history: history)
+                  if let d = try? JSONEncoder().encode(st) { UserDefaults.standard.set(d, forKey: "autotune") }
+              }
+
+              private func load() {
+                  guard let d = UserDefaults.standard.data(forKey: "autotune"), let st = try? JSONDecoder().decode(State.self, from: d) else { return }
+                  best = st.best; bestScores = st.bestScores; cand = st.cand; candScores = st.candScores
+                  trial = st.trial; changed = st.changed; history = st.history
+              }
+
+              /// tuned.json: same setting names as tsb_bot.py (put it next to tsb_bot.py on the PC).
+              func exportFile() throws -> URL {
+                  var d: [String: Any] = [:]
+                  for k in Params.keys { d[k] = (best[k] * 1000).rounded() / 1000 }
+                  d["score"] = (mean(bestScores) * 10).rounded() / 10
+                  d["tests"] = bestScores.count
+                  d["trials"] = trial
+                  d["from"] = "TSB Link iPad auto-tune"
+                  d["history"] = Array(history.suffix(40))
+                  let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("tuned.json")
+                  try JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]).write(to: url)
+                  return url
+              }
+
+              static func readFile(_ url: URL, base: Params) throws -> Params {
+                  let ok = url.startAccessingSecurityScopedResource()
+                  defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                  let d = try Data(contentsOf: url)
+                  guard let o = try JSONSerialization.jsonObject(with: d) as? [String: Any] else { throw NSError(domain: "TSBLink", code: 5) }
+                  var p = base
+                  for k in Params.keys { if let v = o[k] as? Double { p[k] = v } else if let v = o[k] as? Int { p[k] = Double(v) } }
+                  return p
+              }
+          }
+
+          /// Saves small training pictures (my character + the enemy, 64x96) and what happened, while the bot
+          /// is on - like the PC bot's traindata. A zip every 10 minutes in Files > TSB Link > traindata.
+          final class TrainRecorder {
+              private var dir: URL? = nil
+              private var lines: [String] = []
+              private var n = 0
+              private var started = 0.0
+              private var frameNo = 0
+              static let MAX_BYTES: Int64 = 3_000_000_000
+
+              private var root: URL {
+                  FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("traindata")
+              }
+
+              private func folderBytes() -> Int64 {
+                  let fm = FileManager.default
+                  guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+                  return items.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+              }
+
+              static func crop(_ img: CGImage, _ b: Box) -> CGImage? {
+                  let W = Double(img.width), H = Double(img.height)
+                  let w = b.x2 - b.x1, h = b.y2 - b.y1
+                  let x1 = max(0, b.x1 - 0.12 * w), x2 = min(W, b.x2 + 0.12 * w)
+                  let y1 = max(0, b.y1 - 0.12 * h), y2 = min(H, b.y2 + 0.12 * h)
+                  guard x2 - x1 >= 8, y2 - y1 >= 8,
+                        let sub = img.cropping(to: CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)),
+                        let ctx = CGContext(data: nil, width: 64, height: 96, bitsPerComponent: 8, bytesPerRow: 64 * 4,
+                                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+                  else { return nil }
+                  ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+                  ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 96))
+                  let s = min(64 / Double(sub.width), 96 / Double(sub.height))
+                  let dw = Double(sub.width) * s, dh = Double(sub.height) * s
+                  ctx.interpolationQuality = .medium
+                  ctx.draw(sub, in: CGRect(x: (64 - dw) / 2, y: 96 - (96 - dh) / 2 - dh, width: dw, height: dh))
+                  return ctx.makeImage()
+              }
+
+              /// Called every frame the bot is on (keeps every 2nd frame).
+              func add(_ img: CGImage, me: Box?, target: Box?, info: [String: Any], now: Double) {
+                  frameNo += 1
+                  if frameNo % 2 == 1 { return }
+                  if me == nil && target == nil { return }
+                  let fm = FileManager.default
+                  if dir == nil {
+                      if folderBytes() > TrainRecorder.MAX_BYTES { return }       // full (3 GB) - send + delete some
+                      let f = DateFormatter(); f.dateFormat = "yyyyMMdd_HHmmss"
+                      let d = fm.temporaryDirectory.appendingPathComponent("train_ipad_" + f.string(from: Date()))
+                      try? fm.createDirectory(at: d.appendingPathComponent("me"), withIntermediateDirectories: true)
+                      try? fm.createDirectory(at: d.appendingPathComponent("tg"), withIntermediateDirectories: true)
+                      dir = d; lines = []; n = 0; started = now
+                  }
+                  guard let d = dir else { return }
+                  for (name, b) in [("me", me), ("tg", target)] {
+                      if let b = b, let c = TrainRecorder.crop(img, b), let j = UIImage(cgImage: c).jpegData(compressionQuality: 0.8) {
+                          try? j.write(to: d.appendingPathComponent(String(format: "%@/%07d.jpg", name, n)))
+                      }
+                  }
+                  var rec = info
+                  rec["i"] = n
+                  rec["t"] = now
+                  rec["W"] = img.width; rec["H"] = img.height
+                  rec["me_box"] = me.map { [$0.x1, $0.y1, $0.x2, $0.y2, $0.conf] }
+                  rec["tg_box"] = target.map { [$0.x1, $0.y1, $0.x2, $0.y2, $0.conf] }
+                  if let data = try? JSONSerialization.data(withJSONObject: rec), let s = String(data: data, encoding: .utf8) { lines.append(s) }
+                  n += 1
+                  if now - started > 600 { close() }
+              }
+
+              /// Zips what's collected into Documents/traindata.
+              func close() {
+                  guard let d = dir else { return }
+                  dir = nil
+                  if n < 100 { try? FileManager.default.removeItem(at: d); return }
+                  try? (lines.joined(separator: "\n") + "\n").write(to: d.appendingPathComponent("log.jsonl"), atomically: true, encoding: .utf8)
+                  let fm = FileManager.default
+                  try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+                  let out = root.appendingPathComponent(d.lastPathComponent + ".zip")
+                  var err: NSError?
+                  NSFileCoordinator().coordinate(readingItemAt: d, options: [.forUploading], error: &err) { z in
+                      try? fm.removeItem(at: out)
+                      try? fm.copyItem(at: z, to: out)
+                  }
+                  try? fm.removeItem(at: d)
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/BlackBox.swift' <<'__TSBLINK_EOF__'
           import Foundation
           import UIKit
@@ -261,6 +547,7 @@ jobs:
           mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/ContentView.swift' <<'__TSBLINK_EOF__'
           import SwiftUI
+          import UniformTypeIdentifiers
           import UIKit
 
           final class Brain: ObservableObject {
@@ -274,6 +561,9 @@ jobs:
               @Published var uiLine = ""
               @Published var scoreLine = ""
               @Published var targetLabel = ""
+              @Published var tuneLine = ""
+              @Published var tuneBest = ""
+              @Published var tuneLog: [String] = []
               private var detector: Detector?
               private var busy = false
               private let q = DispatchQueue(label: "detect", qos: .userInitiated)
@@ -289,6 +579,10 @@ jobs:
               private var actReader: ActionReader? = nil
               private var curImg: CGImage? = nil
               private let stats = Stats()
+              private let tuner = AutoTune()
+              private let trec = TrainRecorder()
+              private var tuneOn = false, trainOn = false
+              private var baseParams = Params()
               private var botOn = false
               private var lastLine = 0.0
               private let box = BlackBox()
@@ -321,7 +615,13 @@ jobs:
               func setBot(_ on: Bool, settings: BotSettings) {
                   let tf = settings.turnFull, mb = settings.moveButtons
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
+                  let tOn = settings.tuneOn, rOn = settings.trainOn
                   q.async {
+                      self.baseParams.turnFull = tf
+                      if tOn && !self.tuneOn { self.tuner.start(from: self.baseParams) }
+                      self.tuneOn = tOn
+                      if !rOn && self.trainOn { self.trec.close() }
+                      self.trainOn = rOn
                       self.input?.turnFull = tf
                       self.input?.moveButtons = mb
                       self.minCrowd = mc; self.ultMove = um
@@ -332,6 +632,8 @@ jobs:
                           if self.stats.secs >= 10 { let l = "last session: " + self.stats.line; self.lastScore = l
                               DispatchQueue.main.async { self.scoreLine = l } }
                           self.stats.reset()
+                          self.trec.close()
+                          self.tuner.pause()
                       }
                       if let i = self.input, (on && !self.botOn) || md != self.mode {      // fresh start
                           if md != self.mode { i.release() }
@@ -375,11 +677,13 @@ jobs:
                           + "   moves " + (ui.slots.map { $0.enumerated().map { "\($0.offset + 1)" + ($0.element ? "x" : "ok") }.joined(separator: " ") } ?? "?")
                       DispatchQueue.main.async { self.uiLine = uiLine }
                       defer { self.box.add(arrived, jpg, info) }
-                      if !self.botOn { self.stats.pause() }
+                      if !self.botOn { self.stats.pause(); self.tuner.pause() }
                       guard self.botOn, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
                       let W = Double(img.width), H = Double(img.height)
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
                       self.curImg = img
+                      let prm = self.tuneOn ? self.tuner.current : self.baseParams
+                      fg.p = prm; sb.fight.p = prm; inp.turnFull = prm.turnFull
                       let isSaitama = self.mode == "saitama"
                       let fb = isSaitama ? sb.fight : fg
                       if isSaitama { sb.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
@@ -396,7 +700,20 @@ jobs:
                           inp.setAim(nil)
                       }
                       inp.frameDone(state: bState)
-                      self.stats.update(Date().timeIntervalSince1970, hp: ui.hp, ult: ui.ult, state: bState, acts: inp.acts)
+                      let nowT = Date().timeIntervalSince1970
+                      self.stats.update(nowT, hp: ui.hp, ult: ui.ult, state: bState, acts: inp.acts)
+                      let fighting = fb.seenTarget != nil || nowT - fb.targetSeen < 2.0
+                      if self.tuneOn {
+                          self.tuner.update(nowT, hp: ui.hp, ult: ui.ult, fighting: fighting)
+                          let tl = self.tuner.progress, tb = self.tuner.bestLine, lg = Array(self.tuner.history.suffix(6))
+                          DispatchQueue.main.async { self.tuneLine = tl; self.tuneBest = tb; self.tuneLog = lg }
+                      }
+                      if self.trainOn {
+                          var ti: [String: Any] = ["state": bState, "acts": inp.acts, "blk": fb.blocking ? 1 : 0, "mode": self.mode]
+                          if let h = ui.hp { ti["hp"] = h }
+                          if let u = ui.ult { ti["ult"] = u }
+                          self.trec.add(img, me: fb.seenMe, target: fb.seenTarget, info: ti, now: nowT)
+                      }
                       let acts = inp.acts.joined(separator: " "); inp.acts = []
                       var tLabel = ""
                       if let ea = fb.enemyAct, let mi = ea.indices.max(by: { ea[$0] < ea[$1] }) {
@@ -429,6 +746,27 @@ jobs:
 
               private var lastScore = ""
 
+              func exportTune(_ done: @escaping (Result<URL, Error>) -> Void) {
+                  q.async { let r = Result { try self.tuner.exportFile() }; DispatchQueue.main.async { done(r) } }
+              }
+
+              func importTune(_ url: URL, _ done: @escaping (String) -> Void) {
+                  q.async {
+                      do {
+                          let p = try AutoTune.readFile(url, base: self.baseParams)
+                          self.tuner.importParams(p)
+                          DispatchQueue.main.async { done("imported settings") }
+                      } catch { DispatchQueue.main.async { done("import failed: \(error.localizedDescription)") } }
+                  }
+              }
+
+              func resetTune() {
+                  q.async {
+                      self.tuner.reset(to: self.baseParams)
+                      DispatchQueue.main.async { self.tuneLine = "auto-tune reset to defaults"; self.tuneBest = ""; self.tuneLog = [] }
+                  }
+              }
+
               private func hookReader() {
                   let rd: (Box) -> [Double]? = { [unowned self] b in
                       guard let ar = self.actReader, let img = self.curImg else { return nil }
@@ -458,6 +796,8 @@ jobs:
               @State private var control = false
               @State private var bot = false
               @State private var boxMsg = ""
+              @State private var tuneMsg = ""
+              @State private var importing = false
 
               var body: some View {
                   VStack(spacing: 6) {
@@ -532,6 +872,31 @@ jobs:
                       Text(brain.botLine.isEmpty ? link.tvMsg : brain.botLine + "   | TV: " + link.tvMsg)
                           .font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                       Text(brain.uiLine).font(.caption).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
+                      HStack {
+                          Toggle("Auto-tune", isOn: Binding(get: { settings.tuneOn }, set: { settings.tuneOn = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          Toggle("Save training data", isOn: Binding(get: { settings.trainOn }, set: { settings.trainOn = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          Button("Export settings") {
+                              brain.exportTune { r in
+                                  switch r {
+                                  case .success(let url): tuneMsg = "exported tuned.json"; shareFile(url)
+                                  case .failure(let e): tuneMsg = "export failed: " + e.localizedDescription
+                                  }
+                              }
+                          }.buttonStyle(.bordered).font(.caption)
+                          Button("Import") { importing = true }.buttonStyle(.bordered).font(.caption)
+                          Button("Reset tune") { brain.resetTune() }.buttonStyle(.bordered).font(.caption)
+                          Text(tuneMsg).font(.caption2)
+                          Spacer()
+                      }
+                      if settings.tuneOn {
+                          Text(brain.tuneLine + "   |   " + brain.tuneBest).font(.caption2).monospacedDigit().foregroundColor(.orange)
+                              .frame(maxWidth: .infinity, alignment: .leading)
+                          if let lastLog = brain.tuneLog.last {
+                              Text("last: " + lastLog).font(.caption2).foregroundColor(.orange).frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                      }
                       if !brain.scoreLine.isEmpty {
                           Text("score: " + brain.scoreLine).font(.caption2).monospacedDigit().foregroundColor(.cyan)
                               .frame(maxWidth: .infinity, alignment: .leading)
@@ -581,6 +946,9 @@ jobs:
                       brain.setup(send: { l.send($0) })
                   }
                   .onChange(of: bot) { on in brain.setBot(on, settings: settings) }
+                  .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { r in
+                      if case .success(let url) = r { brain.importTune(url) { tuneMsg = $0 } }
+                  }
               }
 
               func box(_ r: CGRect, _ fit: CGRect, _ c: Color, _ w: CGFloat) -> some View {
@@ -734,10 +1102,12 @@ jobs:
               func hold(_ k: String, _ on: Bool)   // "f" = block
               func release()
               func retreat(_ side: Double)         // walk away from the enemy (side: -1 = away to the left)
+              func sideDash(_ dir: Double)         // dash left (-1) / right (+1)
           }
 
           extension BotInput {
               func retreat(_ side: Double) {}
+              func sideDash(_ dir: Double) {}
           }
 
           final class Box {
@@ -749,6 +1119,56 @@ jobs:
               var cy: Double { (y1 + y2) / 2 }
               var h: Double { y2 - y1 }
               var w: Double { x2 - x1 }
+          }
+
+          /// The numbers the auto-tuner is allowed to change (same names as the PC bot's settings,
+          /// so tuned values can be exported to tsb_bot.py).
+          struct Params: Codable, Equatable {
+              var REACH_SIZE = 0.65, REACH_SIDE = 1.0, REACH_FRONT = 0.6
+              var M1_EVERY = 0.35
+              var BLOCK_TIME = 0.4
+              var RUSH_GROW = 1.3
+              var TURN_GAIN = 0.15
+              var RETREAT_HP = 0.15
+              var turnFull = 60.0                 // TV only: mouse counts per frame = right stick all the way
+
+              static let ranges: [String: (Double, Double)] = [
+                  "REACH_SIZE": (0.45, 0.85), "REACH_SIDE": (0.7, 1.4), "REACH_FRONT": (0.35, 0.95),
+                  "M1_EVERY": (0.25, 0.48), "BLOCK_TIME": (0.25, 0.65), "RUSH_GROW": (1.12, 1.6),
+                  "TURN_GAIN": (0.09, 0.24), "RETREAT_HP": (0.06, 0.28), "turnFull": (25, 140),
+              ]
+              static let keys = ["REACH_SIZE", "REACH_SIDE", "REACH_FRONT", "M1_EVERY", "BLOCK_TIME", "RUSH_GROW", "TURN_GAIN", "RETREAT_HP", "turnFull"]
+
+              subscript(k: String) -> Double {
+                  get {
+                      switch k {
+                      case "REACH_SIZE": return REACH_SIZE
+                      case "REACH_SIDE": return REACH_SIDE
+                      case "REACH_FRONT": return REACH_FRONT
+                      case "M1_EVERY": return M1_EVERY
+                      case "BLOCK_TIME": return BLOCK_TIME
+                      case "RUSH_GROW": return RUSH_GROW
+                      case "TURN_GAIN": return TURN_GAIN
+                      case "RETREAT_HP": return RETREAT_HP
+                      default: return turnFull
+                      }
+                  }
+                  set {
+                      let r = Params.ranges[k] ?? (-1e9, 1e9)
+                      let v = min(max(newValue, r.0), r.1)
+                      switch k {
+                      case "REACH_SIZE": REACH_SIZE = v
+                      case "REACH_SIDE": REACH_SIDE = v
+                      case "REACH_FRONT": REACH_FRONT = v
+                      case "M1_EVERY": M1_EVERY = v
+                      case "BLOCK_TIME": BLOCK_TIME = v
+                      case "RUSH_GROW": RUSH_GROW = v
+                      case "TURN_GAIN": TURN_GAIN = v
+                      case "RETREAT_HP": RETREAT_HP = v
+                      default: turnFull = v
+                      }
+                  }
+              }
           }
 
           /// Settings (same values as the PC bot, tsb_bot.py)
@@ -785,9 +1205,15 @@ jobs:
               static let WALK_MAX_ANGLE = 0.20
               static let KEEP_SWINGING = 2.0
               static let MIN_CONF = 0.35
-              static let RETREAT_HP = 0.15
+              static let RETREAT_HP = 0.15        // this low (for sure): stop fighting, back away, block rushes
+              static let COMBOS_ON = true         // hit-confirm combos (the ult bar only rises when MY hits land)
+              static let COMBO_MAIN = "2", COMBO_CATCH = "1"
+              static let SWITCH_FRAMES = 3        // a different far-away player must be picked this many frames in a row
+              static let TURN_MAX_FAR = 85.0      // faster turn when the tracked enemy is far off to the side
+              static let SIDE_DODGE_ON = true
+              static let ULT_ON = true            // Garou: use Rampage (DPAD UP) when the bar is full
               static let READ_ACT_ON = false      // act on the enemy reader (watch-only until it's proven on enemies)
-              static let READ_BLOCK_P = 0.80, READ_GUARD_P = 0.80        // this low (for sure): stop fighting, back away, block rushes
+              static let READ_BLOCK_P = 0.80, READ_GUARD_P = 0.80
               static let SELF_SPOT = (0.49, 0.56)
           }
 
@@ -815,6 +1241,19 @@ jobs:
               var feetY: Double? = nil
               var lastMe: (Double, Double)? = nil
               var target: (Double, Double, Double)? = nil      // x, y, h px
+              var targetRaw: (Double, Double, Double)? = nil   // where I last SAW it (no turn guess)
+              var p = Params()
+              var ultOn = Cfg.ULT_ON
+              var comboCatch: String? = Cfg.COMBO_CATCH
+              private var ultHist: [(Double, Double)] = []
+              var lastRise = -1e9, ultKnown = false
+              private var stringStart = -1e9
+              private var combo: (Double, Double)? = nil          // (start time, side)
+              private var comboStep = 0
+              private var switchCand: (Double, Double, Int)? = nil
+              private var trackStart = 0.0
+              private var ultFullSince: Double? = nil
+              private var ultUsedAt = -1e9
               var targetSeen = 0.0
               var vx = 0.0
               var inReachAt = -1e9
@@ -869,6 +1308,7 @@ jobs:
               }
 
               func reset() {
+                  combo = nil; comboStep = 0
                   target = nil
                   state = "SEEK"
                   walkTo(false)
@@ -986,9 +1426,12 @@ jobs:
                       return nil
                   }
                   if recent, let t = target {
-                      let near = others.filter { hypot2($0.cx - t.0, $0.cy - t.1) < max(0.15 * W, 1.5 * t.2) }
+                      let r = targetRaw ?? t
+                      func dist(_ b: Box) -> Double { min(hypot2(b.cx - t.0, b.cy - t.1), hypot2(b.cx - r.0, b.cy - r.1)) }
+                      func cost(_ b: Box) -> Double { dist(b) / W + 0.25 * abs(log(max(b.h, 1) / max(t.2, 1))) }
+                      let near = others.filter { dist($0) < max(0.15 * W, 1.5 * t.2) }
                       if !near.isEmpty {
-                          return near.min(by: { hypot2($0.cx - t.0, $0.cy - t.1) < hypot2($1.cx - t.0, $1.cy - t.1) })
+                          return near.min(by: { cost($0) < cost($1) })
                       }
                       let real = others.filter { $0.h >= 0.035 * H }
                       if real.count == 1 { return real[0] }
@@ -1041,11 +1484,27 @@ jobs:
                   dt = min(0.1, now - (last ?? (now - 0.033)))
                   last = now
                   ui = u
+                  ultTrack(u?.ult, now)
                   health(u?.hp, now)
                   if walking { walkedAt = now }
                   let boxes = boxesIn.filter { $0.conf >= Cfg.MIN_CONF && $0.h >= 0.03 * H }
                   let (me, others) = split(boxes, W, H)
-                  let t = pick(others, W, H, now)
+                  var t = pick(others, W, H, now)
+                  // a different player far from the one I'm fighting: be sure before swinging the camera to it
+                  if let c = t, let tg = target, now - targetSeen < 0.4 {
+                      let r = targetRaw ?? tg
+                      let far = min(hypot2(c.cx - tg.0, c.cy - tg.1), hypot2(c.cx - r.0, c.cy - r.1)) > max(0.25 * W, 2.5 * tg.2)
+                      if far {
+                          if let sc = switchCand, hypot2(c.cx - sc.0, c.cy - sc.1) < max(0.12 * W, 1.5 * c.h) {
+                              switchCand = (c.cx, c.cy, sc.2 + 1)
+                          } else {
+                              switchCand = (c.cx, c.cy, 1)
+                          }
+                          if switchCand!.2 < Cfg.SWITCH_FRAMES { t = nil } else { switchCand = nil; trackStart = now }
+                      } else {
+                          switchCand = nil
+                      }
+                  }
                   let unit = me?.h ?? ((myH ?? 0.15) * H)
                   let mx = me?.cx ?? spot[0] * W
                   let my = me?.cy ?? spot[1] * H
@@ -1067,6 +1526,8 @@ jobs:
                   }
 
                   if let t = t {
+                      if target == nil || now - targetSeen > 0.25 { trackStart = now }
+                      targetRaw = (t.cx, t.cy, t.h)
                       if let tg = target, now - targetSeen < 0.3 {
                           let v = (t.cx - tg.0) / max(0.016, now - targetSeen)
                           vx += 0.3 * (max(-3 * W, min(3 * W, v)) - vx)
@@ -1092,6 +1553,10 @@ jobs:
                   }
 
                   if isFlat(me) { if flatSince == nil { flatSince = now } } else { flatSince = nil }
+                  if combo != nil {
+                      if !isDown(me) && now - lastHit > 0.3 && comboContinue(t, mx, W, now) { walkTo(false); return }
+                      combo = nil; comboStep = 0
+                  }
                   if isDown(me) {
                       downUntil = now
                       blockSet(false)
@@ -1118,10 +1583,10 @@ jobs:
                   blockSet(false)
                   // almost dead: stay alive (health comes back slowly out of combat)
                   let hpNow = hpHist.last?.1 ?? 1.0
-                  lowSince = hpNow < Cfg.RETREAT_HP ? (lowSince ?? now) : nil
+                  lowSince = hpNow < p.RETREAT_HP ? (lowSince ?? now) : nil
                   let veryLow = lowSince != nil && now - lowSince! >= 0.5
                   if veryLow, let t = t, closeEnemy || t.h >= 0.35 * unit, now >= busyUntil {
-                      let rushing = thHist.count >= 3 && t.h >= 0.6 * unit && t.h >= Cfg.RUSH_GROW * thHist[0].1
+                      let rushing = thHist.count >= 3 && t.h >= 0.6 * unit && t.h >= p.RUSH_GROW * thHist[0].1
                       if Cfg.BLOCK_ON && rushing && now >= blockOk {
                           startBlock("almost dead and it's rushing me - BLOCK", now)
                           return
@@ -1133,6 +1598,31 @@ jobs:
                       aim(t.cx - mx, W, gain: 0.5)
                       return
                   }
+                  // rushing in while my block is still on its gap: side dash out instead of eating it
+                  if Cfg.SIDE_DODGE_ON, let t = t, now < blockOk, now >= busyUntil, now >= dashReady, combo == nil,
+                     thHist.count >= 3, t.h >= 0.6 * unit, t.h >= p.RUSH_GROW * thHist[0].1,
+                     now - inReachAt > 0.4, now - walkedAt > Cfg.RUSH_DT {
+                      walkTo(false)
+                      inp.sideDash(t.cx >= mx ? -1 : 1)
+                      dashReady = now + Cfg.DASH_CD
+                      state = "DODGE"
+                      why = "enemy rushing, block not ready - side dash"
+                      return
+                  }
+                  // Garou: Rampage when the bar is full (also keeps the hit-check working - it needs a bar that isn't full)
+                  if ultOn, let u = ui?.ult {
+                      ultFullSince = u >= 0.985 ? (ultFullSince ?? now) : nil
+                      if let fs = ultFullSince, now - fs >= 1.0, now - ultUsedAt > 20, now >= busyUntil,
+                         (hpHist.last?.1 ?? 1) >= 0.3, closeEnemy {
+                          walkTo(false)
+                          inp.key("ult")
+                          ultUsedAt = now
+                          busyUntil = now + 2.5
+                          state = "ULT"
+                          why = "ult full - RAMPAGE"
+                          return
+                      }
+                  }
                   if Cfg.BLOCK_ON && now >= blockOk && now >= busyUntil && closeEnemy {
                       var w: String? = nil
                       if hit && (now < counterReady || !counterOn) {
@@ -1142,7 +1632,7 @@ jobs:
                       } else if Cfg.READ_ACT_ON, let t = t, enemySwing >= Cfg.READ_BLOCK_P, t.h >= 0.6 * unit,
                                 abs(t.cx - mx) < 1.5 * unit, now - lastM1 > 0.45 {
                           w = String(format: "enemy is swinging at me (%.0f%% sure) - BLOCK", enemySwing * 100)
-                      } else if let t = t, thHist.count >= 3, t.h >= 0.6 * unit, t.h >= Cfg.RUSH_GROW * thHist[0].1,
+                      } else if let t = t, thHist.count >= 3, t.h >= 0.6 * unit, t.h >= p.RUSH_GROW * thHist[0].1,
                                 now - inReachAt > 0.4, now - walkedAt > Cfg.RUSH_DT {
                           w = "enemy rushing at me - BLOCK"
                       }
@@ -1194,12 +1684,12 @@ jobs:
                   var creep = false
                   if let t = t {
                       let dx = t.cx - mx, dfeet = t.y2 - feet
-                      let lim = now - inReachAt < Cfg.REACH_HOLD
-                          ? (Cfg.STAY_SIZE, Cfg.STAY_SIDE, Cfg.STAY_FRONT, Cfg.STAY_BACK)
-                          : (Cfg.REACH_SIZE, Cfg.REACH_SIDE, Cfg.REACH_FRONT, Cfg.REACH_BACK)
+                      let lim = now - inReachAt < Cfg.REACH_HOLD      // (stay = reach, a bit looser)
+                          ? (p.REACH_SIZE - 0.10, p.REACH_SIDE + 0.25, p.REACH_FRONT + 0.25, Cfg.STAY_BACK)
+                          : (p.REACH_SIZE, p.REACH_SIDE, p.REACH_FRONT, Cfg.REACH_BACK)
                       reach = t.h >= lim.0 * unit && abs(dx) <= lim.1 * unit && -lim.2 * unit <= dfeet && dfeet <= lim.3 * unit
                       creep = reach && abs(dx) <= 0.6 * unit && abs(vx) < Cfg.CREEP_VX * W
-                          && (dfeet < -Cfg.REACH_FRONT * unit || t.h < Cfg.REACH_SIZE * unit)
+                          && (dfeet < -p.REACH_FRONT * unit || t.h < p.REACH_SIZE * unit)
                       if merged(me, W, H), let me = me, t.x1 < me.x2, me.x1 < t.x2, t.y1 < me.y2, me.y1 < t.y2 {
                           reach = true; creep = false
                       }
@@ -1226,18 +1716,43 @@ jobs:
                       }
                       let guarding = Cfg.READ_ACT_ON && enemyGuard >= Cfg.READ_GUARD_P
                       if guarding { why += " | enemy is blocking - saving my moves" }
-                      if m1s >= Cfg.M1S_BEFORE_MOVE && !guarding {
-                          for (k, cd) in moves {
-                              if Cfg.ENEMY_DOWN_ON && k == stompKey { continue }
-                              if moveReady(k, now) {
-                                  pressMove(k, cd, now)
-                                  busyUntil = now + Cfg.MOVE_PAUSE
-                                  m1s = 0
-                                  return
-                              }
+                      let confirm = Cfg.COMBOS_ON && ultKnown
+                      let landing = now - lastRise < 0.7
+                      if confirm { why += landing ? " | hits LANDING" : " | hits not landing" }
+                      if confirm && m1s >= 2 && !landing && now - stringStart > 0.9 && now - lastM1 > 0.25
+                          && Cfg.BLOCK_ON && now >= blockOk {
+                          m1s = 0
+                          startBlock("my M1s aren't landing (blocked?) - guard up, reset", now)
+                          blockOk = blockUntil + 0.6
+                          return
+                      }
+                      if m1s >= Cfg.M1S_BEFORE_MOVE && !guarding && (landing || !confirm) {
+                          var ready: [String: Bool] = [:]
+                          for (k, _) in moves where !(Cfg.ENEMY_DOWN_ON && k == stompKey) { ready[k] = moveReady(k, now) }
+                          var pickK: String? = nil
+                          if Cfg.COMBOS_ON && ready[Cfg.COMBO_MAIN] == true {
+                              pickK = Cfg.COMBO_MAIN
+                          } else if Cfg.COMBOS_ON && confirm && landing, let cc = comboCatch, ready[cc] == true,
+                                    now >= dashReady, m1s == 3, let t = t {
+                              m1(now)                                   // 4th M1 ragdolls -> side dash -> catch
+                              combo = (now, t.cx >= mx ? 1 : -1)
+                              comboStep = 0
+                              state = "COMBO"; why = "3 hits landed - 4th M1 to ragdoll, then side dash + catch"
+                              return
+                          } else {
+                              pickK = moves.first(where: { ready[$0.0] == true })?.0
+                          }
+                          if let k = pickK {
+                              pressMove(k, moves.first(where: { $0.0 == k })?.1 ?? 17, now)
+                              busyUntil = now + Cfg.MOVE_PAUSE
+                              m1s = 0
+                              return
                           }
                       }
-                      if now - lastM1 >= Cfg.M1_EVERY { m1(now) }
+                      if now - lastM1 >= p.M1_EVERY {
+                          if m1s == 0 || now - lastM1 > 1.5 { stringStart = now }
+                          m1(now)
+                      }
                       return
                   }
 
@@ -1305,7 +1820,7 @@ jobs:
                           walkTo(false)
                           state = "ATTACK"
                           why = "enemy merged into my box - swinging"
-                          if now - lastM1 >= Cfg.M1_EVERY { m1(now) }
+                          if now - lastM1 >= p.M1_EVERY { m1(now) }
                           return
                       }
                       if abs(tx - W / 2) > 0.05 * W { aim(tx - W / 2, W, gain: 0.6) }
@@ -1327,12 +1842,49 @@ jobs:
               private func startBlock(_ w: String, _ now: Double) {
                   blockWhy = w
                   blockStart = now
-                  blockUntil = now + Cfg.BLOCK_TIME
+                  blockUntil = now + p.BLOCK_TIME
                   blockOk = blockUntil + Cfg.BLOCK_GAP
                   walkTo(false)
                   blockSet(true)
                   state = "BLOCK"
                   why = w
+              }
+
+              /// Hit-confirm: the ult bar only fills when MY hits land.
+              func ultTrack(_ u: Double?, _ now: Double) {
+                  guard let u = u else { return }
+                  ultHist = ultHist.filter { now - $0.0 <= 1.0 } + [(now, u)]
+                  ultKnown = u < 0.97
+                  let rec = ultHist.filter { now - $0.0 <= 0.12 }.map { $0.1 }.sorted()
+                  let old = ultHist.filter { now - $0.0 >= 0.25 && now - $0.0 <= 0.6 }.map { $0.1 }.sorted()
+                  if !rec.isEmpty && !old.isEmpty {
+                      let d = rec[rec.count / 2] - old[old.count / 2]
+                      if d > 0.003 && d < 0.1 { lastRise = now }
+                  }
+              }
+
+              /// 4th M1 -> side dash -> catch move. true while busy.
+              private func comboContinue(_ t: Box?, _ mx: Double, _ W: Double, _ now: Double) -> Bool {
+                  guard let cb = combo else { return false }
+                  let t0 = cb.0, side = cb.1
+                  if let t = t { aim(t.cx - mx, W, gain: 0.6) }
+                  let el = now - t0
+                  if el < 0.25 { state = "COMBO"; why = "4th M1 landed - ragdoll, side dash next"; return true }
+                  if comboStep == 0 {
+                      inp.sideDash(side)
+                      dashReady = now + Cfg.DASH_CD
+                      comboStep = 1
+                      state = "COMBO"; why = "side dash"
+                      return true
+                  }
+                  if el < 0.45 { return true }
+                  if let cc = comboCatch, moveReady(cc, now) {
+                      pressMove(cc, moves.first(where: { $0.0 == cc })?.1 ?? 17, now)
+                      busyUntil = now + Cfg.MOVE_PAUSE
+                      state = "COMBO"; why = "catch with move \(cc)"
+                  }
+                  combo = nil; comboStep = 0; m1s = 0
+                  return true
               }
 
               func turned(_ counts: Double, _ W: Double) {
@@ -1400,8 +1952,9 @@ jobs:
 
               func aim(_ errPx: Double, _ W: Double, gain: Double = 1.0, follow: Double = 0.0, cap: Double? = nil) {
                   if abs(errPx) < 0.01 * W && abs(follow) < 1 { return }
-                  let cp = cap ?? Cfg.TURN_MAX
-                  let c = max(-cp, min(cp, errPx * Cfg.TURN_GAIN * gain * (1920.0 / W) + follow))
+                  var cp = cap ?? Cfg.TURN_MAX
+                  if abs(errPx) > 0.3 * W, let l = last, l - trackStart >= 0.3 { cp = max(cp, Cfg.TURN_MAX_FAR) }
+                  let c = max(-cp, min(cp, errPx * p.TURN_GAIN * gain * (1920.0 / W) + follow))
                   inp.turn(c)
                   turned(c, W)
               }
@@ -1567,6 +2120,8 @@ jobs:
               @Published var mode: String { didSet { save() } }           // "garou" / "saitama"
               @Published var minCrowd: Int { didSet { save() } }
               @Published var ultMove: String { didSet { save() } }        // "random" / "table" / "serious"
+              @Published var tuneOn: Bool { didSet { save() } }
+              @Published var trainOn: Bool { didSet { save() } }
 
               init() {
                   let d = UserDefaults.standard
@@ -1575,6 +2130,8 @@ jobs:
                   mode = d.string(forKey: "mode") ?? "garou"
                   minCrowd = d.object(forKey: "minCrowd") != nil ? d.integer(forKey: "minCrowd") : 3
                   ultMove = d.string(forKey: "ultMove") ?? "random"
+                  tuneOn = d.bool(forKey: "tuneOn")
+                  trainOn = d.bool(forKey: "trainOn")
               }
               func save() {
                   UserDefaults.standard.set(turnFull, forKey: "turnFull")
@@ -1582,6 +2139,8 @@ jobs:
                   UserDefaults.standard.set(mode, forKey: "mode")
                   UserDefaults.standard.set(minCrowd, forKey: "minCrowd")
                   UserDefaults.standard.set(ultMove, forKey: "ultMove")
+                  UserDefaults.standard.set(tuneOn, forKey: "tuneOn")
+                  UserDefaults.standard.set(trainOn, forKey: "trainOn")
               }
           }
 
@@ -1638,6 +2197,17 @@ jobs:
 
               private var retreatSide: Double? = nil
               func retreat(_ side: Double) { retreatSide = side; acts.append("retreat") }
+
+              /// Side dash: push the stick sideways first (the dash goes where the stick points), then Y.
+              private var sideUntil = 0.0, sideDir = 0.0
+              func sideDash(_ dir: Double) {
+                  sideDir = dir >= 0 ? 1 : -1
+                  sideUntil = Date().timeIntervalSince1970 + 0.2
+                  send(String(format: "S %.3f 0.000 %.3f 0.000", sideDir, rxPrev))
+                  lastSent = ""
+                  tap("Y")
+                  acts.append(sideDir > 0 ? "SIDE DASH right" : "SIDE DASH left")
+              }
               private var rxPrev = 0.0
 
               /// Set by the Saitama brain: left stick for this frame only (overrides walking).
@@ -1656,7 +2226,10 @@ jobs:
               /// Once per frame, after the brain: send both sticks.
               func frameDone(state: String) {
                   var lx = 0.0, ly = 0.0
-                  if let o = stickOverride {
+                  if Date().timeIntervalSince1970 < sideUntil {
+                      lx = sideDir; ly = 0
+                      stickOverride = nil
+                  } else if let o = stickOverride {
                       lx = o.0; ly = o.1
                       stickOverride = nil
                   } else if walking {
@@ -1732,6 +2305,8 @@ jobs:
                   fight.moves = [("1", 10.0), ("2", 14.0), ("4", 12.0)]   // Normal Punch, Consecutive Punches, Uppercut (no Shove)
                   fight.counterOn = false
                   fight.stompKey = nil
+                  fight.ultOn = false          // Serious Mode is handled here
+                  fight.comboCatch = nil
               }
 
               var hp: Double { fight.hpHist.last?.1 ?? 1.0 }
