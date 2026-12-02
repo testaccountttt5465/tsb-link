@@ -11,6 +11,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -57,6 +58,127 @@ jobs:
           	<true/>
           </dict>
           </plist>
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/ActionReader.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import CoreGraphics
+          import CoreML
+
+          /// What is the enemy doing? Small model trained on the bot's own character (+ labelled enemies) from
+          /// PC black boxes. Classes: idle, attack, move, block, dash, down, hurt.
+          final class ActionReader {
+              static let CLS = ["idle", "attack", "move", "block", "dash", "down", "hurt"]
+              static let CW = 64, CH = 96
+              private let model: MLModel
+              private var buf = [UInt8](repeating: 0, count: ActionReader.CW * ActionReader.CH * 4)
+
+              init() throws {
+                  guard let url = Bundle.main.url(forResource: "tsb_action", withExtension: "mlmodelc") else {
+                      throw NSError(domain: "TSBLink", code: 3, userInfo: [NSLocalizedDescriptionKey: "tsb_action model missing"])
+                  }
+                  let cfg = MLModelConfiguration()
+                  cfg.computeUnits = .all
+                  model = try MLModel(contentsOf: url, configuration: cfg)
+              }
+
+              /// box in image pixels. Returns probabilities (7) or nil.
+              func read(_ img: CGImage, _ b: Box) -> [Double]? {
+                  let W = Double(img.width), H = Double(img.height)
+                  let w = b.x2 - b.x1, h = b.y2 - b.y1
+                  let x1 = max(0, b.x1 - 0.12 * w), x2 = min(W, b.x2 + 0.12 * w)
+                  let y1 = max(0, b.y1 - 0.12 * h), y2 = min(H, b.y2 + 0.12 * h)
+                  guard x2 - x1 >= 8, y2 - y1 >= 8,
+                        let sub = img.cropping(to: CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)) else { return nil }
+                  let cw = Double(ActionReader.CW), ch = Double(ActionReader.CH)
+                  let s = min(cw / Double(sub.width), ch / Double(sub.height))
+                  let dw = max(1, Double(sub.width) * s), dh = max(1, Double(sub.height) * s)
+                  for i in 0..<buf.count { buf[i] = 0 }
+                  buf.withUnsafeMutableBytes { p in
+                      guard let ctx = CGContext(data: p.baseAddress, width: ActionReader.CW, height: ActionReader.CH, bitsPerComponent: 8,
+                                                bytesPerRow: ActionReader.CW * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+                      ctx.interpolationQuality = .medium
+                      // CG draws bottom-up; the letterbox is centred so only the y offset needs flipping
+                      let ox = (cw - dw) / 2, oy = (ch - dh) / 2
+                      ctx.draw(sub, in: CGRect(x: ox, y: ch - oy - dh, width: dw, height: dh))
+                  }
+                  guard let arr = try? MLMultiArray(shape: [1, 3, NSNumber(value: ActionReader.CH), NSNumber(value: ActionReader.CW)], dataType: .float32) else { return nil }
+                  let n = ActionReader.CW * ActionReader.CH
+                  let p = arr.dataPointer.bindMemory(to: Float.self, capacity: 3 * n)
+                  for i in 0..<n {
+                      p[i] = Float(buf[i * 4]) / 255
+                      p[n + i] = Float(buf[i * 4 + 1]) / 255
+                      p[2 * n + i] = Float(buf[i * 4 + 2]) / 255
+                  }
+                  guard let fp = try? MLDictionaryFeatureProvider(dictionary: ["crop": MLFeatureValue(multiArray: arr)]),
+                        let out = try? model.prediction(from: fp),
+                        let z = out.featureValue(for: "logits")?.multiArrayValue else { return nil }
+                  var v = (0..<z.count).map { z[$0].doubleValue }
+                  let m = v.max() ?? 0
+                  v = v.map { exp($0 - m) }
+                  let sum = v.reduce(0, +)
+                  return v.map { $0 / sum }
+              }
+          }
+
+          /// Scoreboard for a bot session: damage taken, damage dealt (the ult bar only fills from hitting
+          /// people), deaths, knockdowns. Same as the PC bot's.
+          final class Stats {
+              var secs = 0.0, taken = 0.0, dealt = 0.0
+              var deaths = 0, knockdowns = 0, m1s = 0, moves = 0, blocks = 0
+              private var hpBuf: [Double] = [], ultBuf: [Double] = []
+              private var hpPrev: Double? = nil, ultHigh: Double? = nil
+              private var dead = false, lowSince: Double? = nil, lastCounter = -1e9
+              private var lastState = "", last: Double? = nil
+
+              func reset() {
+                  secs = 0; taken = 0; dealt = 0; deaths = 0; knockdowns = 0; m1s = 0; moves = 0; blocks = 0
+                  hpBuf = []; ultBuf = []; hpPrev = nil; ultHigh = nil; dead = false; lowSince = nil; lastState = ""; last = nil
+              }
+              func pause() { last = nil }
+
+              private func med(_ buf: inout [Double], _ v: Double?) -> Double? {
+                  if let v = v { buf.append(v); if buf.count > 5 { buf.removeFirst() } }
+                  if buf.isEmpty { return nil }
+                  let s = buf.sorted(); return s[s.count / 2]
+              }
+
+              func update(_ now: Double, hp: Double?, ult: Double?, state: String, acts: [String]) {
+                  if let l = last { secs += min(0.2, now - l) }
+                  last = now
+                  if let h = med(&hpBuf, hp) {
+                      if let p = hpPrev { let d = p - h; if d > 0.004 && d < 0.5 { taken += d } }
+                      if h <= 0.02 && !dead { dead = true; deaths += 1 }
+                      if h > 0.5 { dead = false }
+                      hpPrev = h
+                  }
+                  if let u = med(&ultBuf, ult) {
+                      if let hw = ultHigh, u < hw - 0.3 {
+                          lowSince = lowSince ?? now
+                          if now - lowSince! > 2 { ultHigh = u; lowSince = nil }
+                      } else {
+                          lowSince = nil
+                          if ultHigh == nil { ultHigh = u }
+                          else if u - ultHigh! > 0.003 && u - ultHigh! < 0.1 { dealt += u - ultHigh!; ultHigh = u }
+                      }
+                  }
+                  if state == "DOWN" && lastState != "DOWN" { knockdowns += 1 }
+                  lastState = state
+                  for a in acts {
+                      if a == "M1" { m1s += 1 }
+                      else if a == "COUNTER" { if now - lastCounter > 1.5 { moves += 1 }; lastCounter = now }
+                      else if a.hasPrefix("move") || a.hasPrefix("ULT") { moves += 1 }
+                      else if a == "BLOCK" { blocks += 1 }
+                  }
+              }
+
+              var line: String {
+                  let m = max(secs / 60, 1e-6)
+                  return String(format: "%.1f min | dealt ~%.0f ult%% (%.0f/min) | took %.0f%% hp (%.0f/min) | deaths %d | knocked down %d | M1 %d moves %d blocks %d",
+                                secs / 60, dealt * 100, dealt * 100 / m, taken * 100, taken * 100 / m, deaths, knockdowns, m1s, moves, blocks)
+              }
+          }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/BlackBox.swift' <<'__TSBLINK_EOF__'
@@ -150,6 +272,8 @@ jobs:
               @Published var targetBox: CGRect? = nil
               @Published var crowdBox: CGRect? = nil
               @Published var uiLine = ""
+              @Published var scoreLine = ""
+              @Published var targetLabel = ""
               private var detector: Detector?
               private var busy = false
               private let q = DispatchQueue(label: "detect", qos: .userInitiated)
@@ -162,6 +286,9 @@ jobs:
               private var minCrowd = 3
               private var ultMove = "random"
               private let reader = ScreenReader()
+              private var actReader: ActionReader? = nil
+              private var curImg: CGImage? = nil
+              private let stats = Stats()
               private var botOn = false
               private var lastLine = 0.0
               private let box = BlackBox()
@@ -172,6 +299,7 @@ jobs:
                   q.async {
                       do {
                           let d = try Detector()
+                          self.actReader = try? ActionReader()
                           self.detector = d
                           DispatchQueue.main.async { self.info = d.usingCoreML ? "Detector ready (CoreML)" : "Detector ready" }
                       } catch {
@@ -186,6 +314,7 @@ jobs:
                       self.input = i
                       self.fight = FightBrain(i)
                       self.saitama = SaitamaBot(i)
+                      self.hookReader()
                   }
               }
 
@@ -198,12 +327,18 @@ jobs:
                       self.minCrowd = mc; self.ultMove = um
                       self.saitama?.minCrowd = mc; self.saitama?.ultMove = um
                       self.settingsMeta = ["turnFull": tf, "moveButtons": mb, "mode": md, "minCrowd": mc, "ultMove": um]
-                      if self.botOn && !on { self.input?.release(); self.fight?.reset(); self.saitama?.fight.reset() }
+                      if self.botOn && !on {
+                          self.input?.release(); self.fight?.reset(); self.saitama?.fight.reset()
+                          if self.stats.secs >= 10 { let l = "last session: " + self.stats.line; self.lastScore = l
+                              DispatchQueue.main.async { self.scoreLine = l } }
+                          self.stats.reset()
+                      }
                       if let i = self.input, (on && !self.botOn) || md != self.mode {      // fresh start
                           if md != self.mode { i.release() }
                           self.fight = FightBrain(i)
                           let sb = SaitamaBot(i); sb.minCrowd = mc; sb.ultMove = um
                           self.saitama = sb
+                          self.hookReader()
                       }
                       self.mode = md
                       self.botOn = on
@@ -240,9 +375,11 @@ jobs:
                           + "   moves " + (ui.slots.map { $0.enumerated().map { "\($0.offset + 1)" + ($0.element ? "x" : "ok") }.joined(separator: " ") } ?? "?")
                       DispatchQueue.main.async { self.uiLine = uiLine }
                       defer { self.box.add(arrived, jpg, info) }
+                      if !self.botOn { self.stats.pause() }
                       guard self.botOn, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
                       let W = Double(img.width), H = Double(img.height)
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
+                      self.curImg = img
                       let isSaitama = self.mode == "saitama"
                       let fb = isSaitama ? sb.fight : fg
                       if isSaitama { sb.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
@@ -259,7 +396,14 @@ jobs:
                           inp.setAim(nil)
                       }
                       inp.frameDone(state: bState)
+                      self.stats.update(Date().timeIntervalSince1970, hp: ui.hp, ult: ui.ult, state: bState, acts: inp.acts)
                       let acts = inp.acts.joined(separator: " "); inp.acts = []
+                      var tLabel = ""
+                      if let ea = fb.enemyAct, let mi = ea.indices.max(by: { ea[$0] < ea[$1] }) {
+                          tLabel = String(format: "%@ %.0f%%", ActionReader.CLS[mi], ea[mi] * 100)
+                          info["ea"] = ea.map { r4($0) }
+                      }
+                      let sLine = self.stats.line
                       func rect(_ b: Box?) -> CGRect? { b.map { CGRect(x: $0.x1 / W, y: $0.y1 / H, width: $0.w / W, height: $0.h / H) } }
                       func arr(_ b: Box?) -> [Double]? { b.map { [r4($0.x1 / W), r4($0.y1 / H), r4($0.x2 / W), r4($0.y2 / H)] } }
                       info["state"] = bState
@@ -277,15 +421,28 @@ jobs:
                       if show { self.lastLine = now }
                       DispatchQueue.main.async {
                           self.meBox = me; self.targetBox = tg; self.crowdBox = crowd
+                          self.targetLabel = tLabel; self.scoreLine = sLine
                           if show { self.botLine = line }
                       }
                   }
+              }
+
+              private var lastScore = ""
+
+              private func hookReader() {
+                  let rd: (Box) -> [Double]? = { [unowned self] b in
+                      guard let ar = self.actReader, let img = self.curImg else { return nil }
+                      return ar.read(img, b)
+                  }
+                  fight?.readAction = rd
+                  saitama?.fight.readAction = rd
               }
 
               func saveBlackBox(_ done: @escaping (Result<URL, Error>) -> Void) {
                   q.async {
                       var meta = self.settingsMeta
                       meta["app"] = "TSB Link iPad"
+                      meta["score"] = self.stats.secs >= 10 ? self.stats.line : self.lastScore
                       let res = Result { try self.box.save(meta: meta) }
                       DispatchQueue.main.async { done(res) }
                   }
@@ -375,6 +532,10 @@ jobs:
                       Text(brain.botLine.isEmpty ? link.tvMsg : brain.botLine + "   | TV: " + link.tvMsg)
                           .font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                       Text(brain.uiLine).font(.caption).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
+                      if !brain.scoreLine.isEmpty {
+                          Text("score: " + brain.scoreLine).font(.caption2).monospacedDigit().foregroundColor(.cyan)
+                              .frame(maxWidth: .infinity, alignment: .leading)
+                      }
                       Text(brain.info).font(.caption2).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
 
                       GeometryReader { geo in
@@ -392,7 +553,14 @@ jobs:
                                       box(CGRect(x: d.x1, y: d.y1, width: d.x2 - d.x1, height: d.y2 - d.y1), fit, .red, 2)
                                   }
                                   if let m = brain.meBox { box(m, fit, .blue, 3) }
-                                  if let t = brain.targetBox { box(t, fit, .green, 3) }
+                                  if let t = brain.targetBox {
+                                      box(t, fit, .green, 3)
+                                      if !brain.targetLabel.isEmpty {
+                                          Text(brain.targetLabel).font(.caption2.bold()).foregroundColor(.green)
+                                              .padding(2).background(Color.black.opacity(0.6))
+                                              .position(x: fit.minX + t.midX * fit.width, y: max(8, fit.minY + t.minY * fit.height - 10))
+                                      }
+                                  }
                                   if let c = brain.crowdBox { box(c, fit, .yellow, 3) }
                               }
                               if control && link.image != nil {
@@ -617,7 +785,9 @@ jobs:
               static let WALK_MAX_ANGLE = 0.20
               static let KEEP_SWINGING = 2.0
               static let MIN_CONF = 0.35
-              static let RETREAT_HP = 0.15        // this low (for sure): stop fighting, back away, block rushes
+              static let RETREAT_HP = 0.15
+              static let READ_ACT_ON = false      // act on the enemy reader (watch-only until it's proven on enemies)
+              static let READ_BLOCK_P = 0.80, READ_GUARD_P = 0.80        // this low (for sure): stop fighting, back away, block rushes
               static let SELF_SPOT = (0.49, 0.56)
           }
 
@@ -636,6 +806,10 @@ jobs:
               var counterOn = Cfg.COUNTER_ON
               var stompKey: String? = Cfg.STOMP_KEY         // move for ragdolled enemies (nil = none)
               var ui: UIRead? = nil
+              var readAction: ((Box) -> [Double]?)? = nil     // enemy reader (set by the engine)
+              var enemyAct: [Double]? = nil
+              private var eaPrev: [Double]? = nil
+              var enemySwing = 0.0, enemyGuard = 0.0
               var spot = [Cfg.SELF_SPOT.0, Cfg.SELF_SPOT.1]
               var myH: Double? = nil, myW: Double? = nil
               var feetY: Double? = nil
@@ -880,6 +1054,18 @@ jobs:
                   why = ""
                   let hit = now - lastHit < 0.3
 
+                  // what is the enemy doing? (only when it's close enough to matter)
+                  enemyAct = nil
+                  if let t = t, t.h >= 0.5 * unit, let rd = readAction, let ea = rd(t) {
+                      enemyAct = ea
+                      let p = eaPrev ?? ea
+                      enemySwing = min(ea[1] + ea[2], p[1] + p[2])
+                      enemyGuard = min(ea[3], p[3])
+                      eaPrev = ea
+                  } else {
+                      eaPrev = nil; enemySwing = 0; enemyGuard = 0
+                  }
+
                   if let t = t {
                       if let tg = target, now - targetSeen < 0.3 {
                           let v = (t.cx - tg.0) / max(0.016, now - targetSeen)
@@ -953,6 +1139,9 @@ jobs:
                           w = "getting hit, counter not ready - BLOCK"
                       } else if now - downUntil < 0.3 {
                           w = "just got up with the enemy next to me - BLOCK"
+                      } else if Cfg.READ_ACT_ON, let t = t, enemySwing >= Cfg.READ_BLOCK_P, t.h >= 0.6 * unit,
+                                abs(t.cx - mx) < 1.5 * unit, now - lastM1 > 0.45 {
+                          w = String(format: "enemy is swinging at me (%.0f%% sure) - BLOCK", enemySwing * 100)
                       } else if let t = t, thHist.count >= 3, t.h >= 0.6 * unit, t.h >= Cfg.RUSH_GROW * thHist[0].1,
                                 now - inReachAt > 0.4, now - walkedAt > Cfg.RUSH_DT {
                           w = "enemy rushing at me - BLOCK"
@@ -1035,7 +1224,9 @@ jobs:
                           aim(t.cx - mx, W, gain: beside ? Cfg.BESIDE_GAIN : 0.5, follow: follow(W))
                           if beside { why += " | it's beside me - turning to face it" }
                       }
-                      if m1s >= Cfg.M1S_BEFORE_MOVE {
+                      let guarding = Cfg.READ_ACT_ON && enemyGuard >= Cfg.READ_GUARD_P
+                      if guarding { why += " | enemy is blocking - saving my moves" }
+                      if m1s >= Cfg.M1S_BEFORE_MOVE && !guarding {
                           for (k, cd) in moves {
                               if Cfg.ENEMY_DOWN_ON && k == stompKey { continue }
                               if moveReady(k, now) {
@@ -1533,6 +1724,7 @@ jobs:
               private var fireAt: Double? = nil        // facing forward until then, then press
               private var seekDir = 1.0
               private var last: Double? = nil
+              private var avoidUntil = 0.0, avoidSide = 0.6
 
               init(_ inp: PadInput) {
                   self.inp = inp
@@ -1551,8 +1743,8 @@ jobs:
                   crowdRect = nil
 
                   if !ultActive {
-                      readySince = ult >= 0.95 ? (readySince ?? now) : nil
-                      let ready = readySince != nil && now - readySince! >= 0.5
+                      if let u = ui.ult { readySince = u >= 0.985 ? (readySince ?? now) : nil }   // (nil = a flash: keep)
+                      let ready = readySince != nil && now - readySince! >= 0.6
                       ultTries = ultTries.filter { now - $0 < 60 }
                       if ready && hp >= SaitamaBot.ULT_HP_OK && now >= fight.busyUntil && !fight.blocking
                           && ultTries.count < 3 && now - ultPressedAt > 5 {
@@ -1585,9 +1777,14 @@ jobs:
                       inp.stickOverride = (0, 0)
                       return
                   }
-                  if wait > 4.0 && wait < 4.6 && ult >= 0.95 && fireAt == nil {
-                      ultActive = false                            // bar still full: it didn't come out (stunned) - try again later
-                      state = "SERIOUS"; why = "Serious Mode didn't start - will try again"
+                  if hp <= 0.02 {
+                      ultActive = false                            // died - Serious Mode is gone
+                      state = "SEEK"; why = "died - Serious Mode is over"
+                      return
+                  }
+                  if wait > 90 && fireAt == nil {
+                      ultActive = false                            // never found a crowd - start over
+                      state = "SEEK"; why = "Serious for 90 s without a target - resetting"
                       return
                   }
 
@@ -1668,9 +1865,12 @@ jobs:
 
                   // not enough players in one spot: stay out of fights and keep looking
                   let close = others.filter { $0.h >= 0.5 * unit && abs($0.cx - mx) < 2.5 * unit }
-                  if let c = close.max(by: { $0.h < $1.h }) {
-                      let side: Double = c.cx >= mx ? -0.6 : 0.6
-                      inp.stickOverride = (side, 1)
+                  if !close.isEmpty || now < avoidUntil {
+                      if let c = close.max(by: { $0.h < $1.h }) {
+                          if now >= avoidUntil { avoidSide = c.cx >= mx ? -0.6 : 0.6 }   // pick a side, keep it a moment
+                          avoidUntil = now + 0.6
+                      }
+                      inp.stickOverride = (avoidSide, 1)
                       state = "AVOID"
                       why = String(format: "Serious - someone close, backing away (best spot: %d players, need %d) | hp %.0f%%", best.count, minCrowd, hp * 100)
                       return
@@ -1879,6 +2079,8 @@ jobs:
           python to_coreml.py model-src/models/rblx-yolo-orca.pt rblx-yolo-orca.mlpackage
           xcrun coremlcompiler compile rblx-yolo-orca.mlpackage .
           ls -la rblx-yolo-orca.mlmodelc
+          xcrun coremlcompiler compile models/tsb_action.mlpackage .
+          ls -la tsb_action.mlmodelc
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -1897,6 +2099,7 @@ jobs:
         run: |
           APP=ipad/build/Build/Products/Release-iphoneos/TSBLink.app
           cp -R rblx-yolo-orca.mlmodelc "$APP/"
+          cp -R tsb_action.mlmodelc "$APP/"
           ls "$APP"
           mkdir -p Payload && cp -R "$APP" Payload/
           zip -qry TSBLink-unsigned.ipa Payload
