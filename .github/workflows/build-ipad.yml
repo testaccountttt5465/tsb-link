@@ -583,7 +583,8 @@ jobs:
               private let trec = TrainRecorder()
               private var tuneOn = false, trainOn = false
               private var baseParams = Params()
-              private var ngChecked = 0.0, ngTapped = 0.0, ngSeen = 0
+              private var ngTapped = 0.0
+              private let ngFinder = NewGameFinder()
               private var botOn = false
               private var lastLine = 0.0
               private let box = BlackBox()
@@ -685,20 +686,14 @@ jobs:
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
                       self.curImg = img
                       // round over: tap NEW GAME (touch on the TV), then no attack button for 10 s
-                      if nowNG - self.ngChecked > 0.5 {
-                          self.ngChecked = nowNG
-                          if let pt = self.reader.newGameButton() {
-                              self.ngSeen += 1
-                              if self.ngSeen >= 2 && nowNG - self.ngTapped > 3 {
-                                  self.ngTapped = nowNG
-                                  inp.send(String(format: "T %.4f %.4f", Double(pt.x), Double(pt.y)))
-                                  inp.noBUntil = nowNG + 10
-                                  inp.acts.append("TAP NEW GAME")
-                                  info["new_game"] = [Double(pt.x), Double(pt.y)]
-                              }
-                          } else {
-                              self.ngSeen = 0
-                          }
+                      self.ngFinder.check(img, now: nowNG)
+                      if let pt = self.ngFinder.button, nowNG - self.ngTapped > 3 {
+                          self.ngTapped = nowNG
+                          self.ngFinder.tapped()
+                          inp.send(String(format: "T %.4f %.4f", Double(pt.x), Double(pt.y)))
+                          inp.noBUntil = nowNG + 10
+                          inp.acts.append("TAP NEW GAME")
+                          info["new_game"] = [Double(pt.x), Double(pt.y)]
                       }
                       let prm = self.tuneOn ? self.tuner.current : self.baseParams
                       fg.p = prm; sb.fight.p = prm; inp.turnFull = prm.turnFull
@@ -2482,6 +2477,7 @@ jobs:
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/Screen.swift' <<'__TSBLINK_EOF__'
+          import Vision
           import Foundation
           import CoreGraphics
 
@@ -2670,6 +2666,57 @@ jobs:
                   if Double(col + grey) < 0.8 * Double(n) { return nil }
                   return Double(fill) / Double(n)
               }
+          }
+
+
+          /// Finds the "NEW GAME" button by READING the text (Vision OCR) - works whatever the button looks
+          /// like (on the TV it's see-through, on iPad it's solid). Runs on its own queue, about once a second.
+          final class NewGameFinder {
+              private let q = DispatchQueue(label: "ocr", qos: .utility)
+              private let lock = NSLock()
+              private var busy = false
+              private var hits = 0
+              private var point: CGPoint? = nil
+              private var lastCheck = 0.0
+
+              /// Latest result: the button centre (0..1 of the screen) once it was read 2 checks in a row.
+              var button: CGPoint? {
+                  lock.lock(); defer { lock.unlock() }
+                  return hits >= 2 ? point : nil
+              }
+
+              func check(_ img: CGImage, now: Double) {
+                  lock.lock()
+                  if busy || now - lastCheck < 0.9 { lock.unlock(); return }
+                  busy = true; lastCheck = now
+                  lock.unlock()
+                  q.async {
+                      let W = Double(img.width), H = Double(img.height)
+                      let r = CGRect(x: 0.2 * W, y: 0.4 * H, width: 0.6 * W, height: 0.58 * H).integral
+                      var pt: CGPoint? = nil
+                      if let crop = img.cropping(to: r) {
+                          let req = VNRecognizeTextRequest()
+                          req.recognitionLevel = .accurate
+                          req.usesLanguageCorrection = false
+                          try? VNImageRequestHandler(cgImage: crop, options: [:]).perform([req])
+                          for o in req.results ?? [] {
+                              guard let s = o.topCandidates(1).first?.string.uppercased() else { continue }
+                              let t = s.replacingOccurrences(of: " ", with: "")
+                              if t.contains("NEWGAME") || t.contains("NEWGAM") {
+                                  let bb = o.boundingBox                          // 0..1 of the crop, y from the bottom
+                                  pt = CGPoint(x: (r.minX + bb.midX * r.width) / W, y: (r.minY + (1 - bb.midY) * r.height) / H)
+                                  break
+                              }
+                          }
+                      }
+                      self.lock.lock()
+                      if let p = pt { self.hits += 1; self.point = p } else { self.hits = 0; self.point = nil }
+                      self.busy = false
+                      self.lock.unlock()
+                  }
+              }
+
+              func tapped() { lock.lock(); hits = 0; lock.unlock() }
           }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
