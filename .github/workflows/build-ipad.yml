@@ -1570,7 +1570,10 @@ jobs:
                   health(u?.hp, now)
                   if walking { walkedAt = now }
                   let boxes = boxesIn.filter { $0.conf >= Cfg.MIN_CONF && $0.h >= 0.03 * H }
-                  let (me, others) = split(boxes, W, H)
+                  let (me, othersAll) = split(boxes, W, H)
+                  // nobody can be much taller than me on screen: giant boxes are ult/hit effects, not the enemy
+                  let maxH = min(0.75 * H, myH.map { 2.2 * $0 * H } ?? 0.75 * H)
+                  let others = othersAll.filter { $0.h <= maxH }
                   var t = pick(others, W, H, now)
                   // a different player far from the one I'm fighting: be sure before swinging the camera to it
                   if let c = t, let tg = target, now - targetSeen < 0.4 {
@@ -2671,7 +2674,17 @@ jobs:
                                                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
                       ctx.draw(img, in: CGRect(x: 0, y: 0, width: W, height: H))
                   }
-                  return UIRead(hp: health(), slots: hotbar(), ult: ultBar())
+                  return UIRead(hp: steadyHp(health()), slots: hotbar(), ult: ultBar())
+              }
+
+              /// The hp bar misreads for a frame or two in hit flashes / red ult effects (jumps to full and back).
+              /// Median of the last 5 reads (hidden bar = full).
+              private var hpRecent: [Double] = []
+              private func steadyHp(_ raw: Double?) -> Double? {
+                  hpRecent.append(raw ?? 1.0)
+                  if hpRecent.count > 5 { hpRecent.removeFirst() }
+                  let m = hpRecent.sorted()[hpRecent.count / 2]
+                  return m >= 0.999 ? raw : m
               }
 
               @inline(__always) private func px(_ x: Int, _ y: Int) -> (Int, Int, Int) {
