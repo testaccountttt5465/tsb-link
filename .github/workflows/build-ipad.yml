@@ -50,6 +50,10 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
+          	<key>UIBackgroundModes</key>
+          	<array>
+          		<string>audio</string>
+          	</array>
           	<key>NSLocalNetworkUsageDescription</key>
           	<string>TSB Link connects to the TSB Link app on your TV over your Wi-Fi.</string>
           	<key>UIFileSharingEnabled</key>
@@ -70,16 +74,27 @@ jobs:
           final class ActionReader {
               static let CLS = ["idle", "attack", "move", "block", "dash", "down", "hurt"]
               static let CW = 64, CH = 96
-              private let model: MLModel
+              private let fgModel: MLModel
+              private var bgModel: MLModel?
+              private let url: URL
+              private var model: MLModel {
+                  if !KeepAlive.background { return fgModel }
+                  if bgModel == nil {
+                      let c = MLModelConfiguration(); c.computeUnits = .cpuAndNeuralEngine
+                      bgModel = try? MLModel(contentsOf: url, configuration: c)
+                  }
+                  return bgModel ?? fgModel
+              }
               private var buf = [UInt8](repeating: 0, count: ActionReader.CW * ActionReader.CH * 4)
 
               init() throws {
                   guard let url = Bundle.main.url(forResource: "tsb_action", withExtension: "mlmodelc") else {
                       throw NSError(domain: "TSBLink", code: 3, userInfo: [NSLocalizedDescriptionKey: "tsb_action model missing"])
                   }
+                  self.url = url
                   let cfg = MLModelConfiguration()
                   cfg.computeUnits = .all
-                  model = try MLModel(contentsOf: url, configuration: cfg)
+                  fgModel = try MLModel(contentsOf: url, configuration: cfg)
               }
 
               /// box in image pixels. Returns probabilities (7) or nil.
@@ -831,6 +846,7 @@ jobs:
               @StateObject private var brain = Brain()
               @StateObject private var settings = BotSettings()
               @AppStorage("tvHost") private var host = "192.168.1.50"
+              @AppStorage("bgRun") private var bgRun = true
               @State private var showBoxes = true
               @State private var control = false
               @State private var bot = false
@@ -845,8 +861,8 @@ jobs:
                               .textFieldStyle(.roundedBorder)
                               .keyboardType(.numbersAndPunctuation)
                               .frame(maxWidth: 160)
-                          Button(link.connected ? "Disconnect" : "Connect") {
-                              if link.connected { bot = false; link.disconnect() } else { link.connect(host.trimmingCharacters(in: .whitespaces)) }
+                          Button(link.connected || link.active ? "Disconnect" : "Connect") {
+                              if link.connected || link.active { bot = false; link.disconnect(user: true) } else { link.connect(host.trimmingCharacters(in: .whitespaces)) }
                           }
                           .buttonStyle(.borderedProminent)
                           Toggle("Boxes", isOn: $showBoxes).fixedSize()
@@ -924,6 +940,9 @@ jobs:
                       Text(brain.uiLine).font(.caption).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
                       HStack {
                           Toggle("Auto-tune", isOn: Binding(get: { settings.tuneOn }, set: { settings.tuneOn = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          Toggle("Keep running in background", isOn: Binding(get: { bgRun },
+                                 set: { bgRun = $0; KeepAlive.shared.set($0 && link.connected) }))
                               .fixedSize().font(.caption)
                           Toggle("Save training data", isOn: Binding(get: { settings.trainOn }, set: { settings.trainOn = $0; brain.setBot(bot, settings: settings) }))
                               .fixedSize().font(.caption)
@@ -1076,19 +1095,32 @@ jobs:
           final class Detector {
               let minConf: Float = 0.35
               private let model: VNCoreMLModel
+              private let url: URL
+              private var bgModel: VNCoreMLModel?        // used while the app is in the background (no GPU there)
               let usingCoreML = true
 
               init() throws {
                   guard let url = Bundle.main.url(forResource: "rblx-yolo-orca", withExtension: "mlmodelc") else {
                       throw NSError(domain: "TSBLink", code: 1, userInfo: [NSLocalizedDescriptionKey: "model file missing from the app"])
                   }
+                  self.url = url
                   let cfg = MLModelConfiguration()
                   cfg.computeUnits = .all
                   model = try VNCoreMLModel(for: try MLModel(contentsOf: url, configuration: cfg))
               }
 
+              private func pick() -> VNCoreMLModel {
+                  if !KeepAlive.background { return model }
+                  if bgModel == nil {
+                      let cfg = MLModelConfiguration()
+                      cfg.computeUnits = .cpuAndNeuralEngine
+                      bgModel = try? VNCoreMLModel(for: try MLModel(contentsOf: url, configuration: cfg))
+                  }
+                  return bgModel ?? model
+              }
+
               func detect(_ img: CGImage) throws -> [Det] {
-                  let req = VNCoreMLRequest(model: model)
+                  let req = VNCoreMLRequest(model: pick())
                   req.imageCropAndScaleOption = .scaleFill          // 1280x720 -> 1280x736: a tiny stretch, undone below
                   try VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
                   guard let obs = req.results?.first as? VNCoreMLFeatureValueObservation,
@@ -2011,6 +2043,79 @@ jobs:
           }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/KeepAlive.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import AVFoundation
+          import UIKit
+
+          /// Keeps TSB Link running when you switch apps or lock the iPad: it plays silence (mixed with your
+          /// other sounds, so it never stops music/videos). iOS lets apps that play audio keep running.
+          final class KeepAlive {
+              static let shared = KeepAlive()
+              /// true while the app is in the background - the GPU can't be used then, so the models switch to CPU/Neural Engine.
+              static var background = false
+
+              private var player: AVAudioPlayer?
+              private var on = false
+
+              private init() {
+                  let nc = NotificationCenter.default
+                  nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in KeepAlive.background = true }
+                  nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in KeepAlive.background = false }
+                  nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+                      guard let self = self, self.on,
+                            let v = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                            AVAudioSession.InterruptionType(rawValue: v) == .ended else { return }
+                      self.play()
+                  }
+                  nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                      guard let self = self, self.on else { return }
+                      self.player = nil; self.play()
+                  }
+                  // check now and then that the silence is still playing
+                  Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                      guard let self = self, self.on else { return }
+                      if self.player?.isPlaying != true { self.play() }
+                  }
+              }
+
+              func set(_ want: Bool) {
+                  DispatchQueue.main.async {
+                      self.on = want
+                      if want { self.play() } else {
+                          self.player?.stop(); self.player = nil
+                          try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                      }
+                  }
+              }
+
+              private func play() {
+                  let s = AVAudioSession.sharedInstance()
+                  try? s.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                  try? s.setActive(true)
+                  if player == nil {
+                      player = try? AVAudioPlayer(data: KeepAlive.silentWav())
+                      player?.numberOfLoops = -1
+                      player?.volume = 0.01
+                  }
+                  player?.play()
+              }
+
+              /// 1 second of silence as a WAV file (8 kHz, 16-bit, mono).
+              static func silentWav() -> Data {
+                  let rate: UInt32 = 8000, n: UInt32 = 8000 * 2
+                  var d = Data()
+                  func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+                  func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+                  d.append("RIFF".data(using: .ascii)!); u32(36 + n); d.append("WAVE".data(using: .ascii)!)
+                  d.append("fmt ".data(using: .ascii)!); u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16)
+                  d.append("data".data(using: .ascii)!); u32(n)
+                  d.append(Data(count: Int(n)))
+                  return d
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/Link.swift' <<'__TSBLINK_EOF__'
           import Foundation
           import Network
@@ -2034,8 +2139,24 @@ jobs:
               private var frameTimes: [Date] = []
               private var pingTimer: Timer?
 
+              private var want: String? { didSet { let a = want != nil; DispatchQueue.main.async { self.active = a } } }   // host to stay connected to (cleared only by the Disconnect button)
+              @Published var active = false
+              private var retryAt = 0.0
+
+              private func dropped() {
+                  connected = false
+                  guard let h = want, Date().timeIntervalSince1970 > retryAt else { return }
+                  retryAt = Date().timeIntervalSince1970 + 2
+                  status = "Lost the TV - reconnecting..."
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                      guard let self = self, self.want == h, !self.connected else { return }
+                      self.connect(h)
+                  }
+              }
+
               func connect(_ host: String) {
                   disconnect()
+                  want = host
                   let tcp = NWProtocolTCP.Options()
                   tcp.noDelay = true
                   let params = NWParameters(tls: nil, tcp: tcp)
@@ -2045,17 +2166,19 @@ jobs:
                   status = "Connecting to \(host)..."
                   c.stateUpdateHandler = { [weak self] st in
                       DispatchQueue.main.async {
-                          guard let self = self else { return }
+                          guard let self = self, self.conn === c else { return }     // ignore an old, replaced connection
                           switch st {
                           case .ready:
                               self.connected = true
                               self.status = "Connected to \(host)"
+                              if UserDefaults.standard.object(forKey: "bgRun") == nil || UserDefaults.standard.bool(forKey: "bgRun") { KeepAlive.shared.set(true) }
                               self.startPings()
                           case .failed(let e):
-                              self.connected = false
                               self.status = "Failed: \(e.localizedDescription)"
+                              self.dropped()
                           case .waiting(let e):
                               self.status = "Waiting: \(e.localizedDescription) (same Wi-Fi? right IP? Local Network allowed?)"
+                              if self.want != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if !self.connected, case .waiting = c.state { self.dropped() } } }
                           case .cancelled:
                               self.connected = false
                           default: break
@@ -2066,7 +2189,8 @@ jobs:
                   readType()
               }
 
-              func disconnect() {
+              func disconnect(user: Bool = false) {
+                  if user { want = nil; KeepAlive.shared.set(false) }
                   pingTimer?.invalidate(); pingTimer = nil
                   if let c = conn { send("X"); c.cancel() }
                   conn = nil
@@ -2094,7 +2218,7 @@ jobs:
                       if let d = data, d.count == n {
                           done(d)
                       } else if err != nil || complete {
-                          DispatchQueue.main.async { self?.connected = false; self?.status = "Disconnected" }
+                          DispatchQueue.main.async { guard let self = self, self.conn === c else { return }; self.status = "Disconnected"; self.dropped() }
                       }
                   }
               }
@@ -2111,7 +2235,7 @@ jobs:
                       if t == UInt8(ascii: "F") {
                           self.read(12) { h in
                               let len = self.int32(h, 8)
-                              if len <= 0 || len > 20_000_000 { DispatchQueue.main.async { self.disconnect() }; return }
+                              if len <= 0 || len > 20_000_000 { DispatchQueue.main.async { self.disconnect(); self.dropped() }; return }
                               self.read(len) { jpg in
                                   self.gotFrame(jpg)
                                   self.readType()
@@ -2129,7 +2253,7 @@ jobs:
                       } else if t == UInt8(ascii: "M") {
                           self.read(4) { h in
                               let len = self.int32(h, 0)
-                              if len <= 0 || len > 10000 { DispatchQueue.main.async { self.disconnect() }; return }
+                              if len <= 0 || len > 10000 { DispatchQueue.main.async { self.disconnect(); self.dropped() }; return }
                               self.read(len) { m in
                                   let txt = String(data: m, encoding: .utf8) ?? ""
                                   self.tvNow = txt
@@ -2138,7 +2262,7 @@ jobs:
                               }
                           }
                       } else {
-                          DispatchQueue.main.async { self.disconnect(); self.status = "Bad data from TV" }
+                          DispatchQueue.main.async { self.disconnect(); self.status = "Bad data from TV"; self.dropped() }
                       }
                   }
               }
@@ -2739,6 +2863,7 @@ jobs:
                           let req = VNRecognizeTextRequest()
                           req.recognitionLevel = .accurate
                           req.usesLanguageCorrection = false
+                          if KeepAlive.background { req.usesCPUOnly = true }
                           try? VNImageRequestHandler(cgImage: crop, options: [:]).perform([req])
                           for o in req.results ?? [] {
                               guard let s = o.topCandidates(1).first?.string.uppercased() else { continue }
