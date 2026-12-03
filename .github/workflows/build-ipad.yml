@@ -600,6 +600,7 @@ jobs:
               private var baseParams = Params()
               private var ngTapped = 0.0
               private var ngSeq = BotSettings.ngDefault
+              private var ngAuto = true
               private var seqUntil = 0.0
               static let padKeys: [String: Int] = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10,
                                                    "SEL": 11, "BACK": 11, "START": 12, "U": 17, "R": 18, "D": 19, "L": 20]
@@ -654,10 +655,11 @@ jobs:
               func setBot(_ on: Bool, settings: BotSettings) {
                   let tf = settings.turnFull, mb = settings.moveButtons
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
-                  let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq
+                  let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto
                   self.friends.setNames(settings.friendNames)
                   q.async {
                       self.ngSeq = ns
+                      self.ngAuto = na
                       self.baseParams.turnFull = tf
                       if tOn && !self.tuneOn { self.tuner.start(from: self.baseParams) }
                       self.tuneOn = tOn
@@ -729,7 +731,10 @@ jobs:
                       let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
                       self.curImg = img
                       // round over: NEW GAME read on screen -> press the controller sequence, then no B for 10 s
-                      if ngSeen, nowNG - self.ngTapped > 8 {
+                      // NEW GAME on screen (read even once in the last ~1 s): no B for 10 s from the latest sighting
+                      let ngLast = self.ngFinder.lastSeen
+                      if nowNG - ngLast < 1.2 { inp.noBUntil = max(inp.noBUntil, ngLast + 10) }
+                      if self.ngAuto, ngSeen, nowNG - self.ngTapped > 8 {
                           self.ngTapped = nowNG
                           self.ngFinder.tapped()
                           self.pressNewGame()
@@ -937,7 +942,9 @@ jobs:
                           Spacer()
                       }
                       HStack {
-                          Text("NEW GAME buttons:").font(.caption)
+                          Toggle("Auto NEW GAME", isOn: Binding(get: { settings.ngAuto }, set: { settings.ngAuto = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          Text("buttons:").font(.caption)
                           TextField(BotSettings.ngDefault, text: Binding(get: { settings.ngSeq },
                                     set: { settings.ngSeq = $0; brain.setBot(bot, settings: settings) }))
                               .font(.caption.monospaced()).textInputAutocapitalization(.characters).autocorrectionDisabled()
@@ -2511,7 +2518,8 @@ jobs:
               @Published var ultMove: String { didSet { save() } }        // "random" / "table" / "serious"
               @Published var tuneOn: Bool { didSet { save() } }
               @Published var trainOn: Bool { didSet { save() } }
-              @Published var ngSeq: String { didSet { save() } }          // buttons pressed when NEW GAME shows
+              @Published var ngSeq: String { didSet { save() } }
+              @Published var ngAuto: Bool { didSet { save() } }           // press the NEW GAME buttons by itself          // buttons pressed when NEW GAME shows
               static let ngDefault = "SEL D A D U D A"
               // friends the bot won't attack (their name tag text)
               @Published var friend1On: Bool { didSet { save() } }
@@ -2530,6 +2538,7 @@ jobs:
                   tuneOn = d.bool(forKey: "tuneOn")
                   trainOn = d.bool(forKey: "trainOn")
                   ngSeq = d.string(forKey: "ngSeq") ?? BotSettings.ngDefault
+                  ngAuto = d.object(forKey: "ngAuto") == nil ? true : d.bool(forKey: "ngAuto")
                   friend1On = d.bool(forKey: "friend1On"); friend1 = d.string(forKey: "friend1") ?? "Flame"
                   friend2On = d.bool(forKey: "friend2On"); friend2 = d.string(forKey: "friend2") ?? "Llun"
               }
@@ -2542,6 +2551,7 @@ jobs:
                   UserDefaults.standard.set(tuneOn, forKey: "tuneOn")
                   UserDefaults.standard.set(trainOn, forKey: "trainOn")
                   UserDefaults.standard.set(ngSeq, forKey: "ngSeq")
+                  UserDefaults.standard.set(ngAuto, forKey: "ngAuto")
                   UserDefaults.standard.set(friend1On, forKey: "friend1On"); UserDefaults.standard.set(friend1, forKey: "friend1")
                   UserDefaults.standard.set(friend2On, forKey: "friend2On"); UserDefaults.standard.set(friend2, forKey: "friend2")
               }
@@ -3098,7 +3108,7 @@ jobs:
 
               func check(_ img: CGImage, now: Double) {
                   lock.lock()
-                  if busy || now - lastCheck < 0.9 { lock.unlock(); return }
+                  if busy || now - lastCheck < 0.5 { lock.unlock(); return }
                   busy = true; lastCheck = now
                   lock.unlock()
                   q.async {
@@ -3122,13 +3132,16 @@ jobs:
                           }
                       }
                       self.lock.lock()
-                      if let p = pt { self.hits += 1; self.point = p } else { self.hits = 0; self.point = nil }
+                      if let p = pt { self.hits += 1; self.point = p; self.seenAt = now } else { self.hits = 0; self.point = nil }
                       self.busy = false
                       self.lock.unlock()
                   }
               }
 
               func tapped() { lock.lock(); hits = 0; lock.unlock() }
+              /// last time the text was read at all (even once)
+              private var seenAt = -1e9
+              var lastSeen: Double { lock.lock(); defer { lock.unlock() }; return seenAt }
           }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
