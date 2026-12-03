@@ -621,6 +621,7 @@ jobs:
                   }
               }
               private let ngFinder = NewGameFinder()
+              let friends = FriendSpotter()
               private var botOn = false
               private var lastLine = 0.0
               private let box = BlackBox()
@@ -654,6 +655,7 @@ jobs:
                   let tf = settings.turnFull, mb = settings.moveButtons
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
                   let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq
+                  self.friends.setNames(settings.friendNames)
                   q.async {
                       self.ngSeq = ns
                       self.baseParams.turnFull = tf
@@ -736,6 +738,15 @@ jobs:
                           DispatchQueue.main.async { self.botLine = "NEW GAME seen - pressing " + sq }
                           return
                       }
+                      // friends: read name tags in the background, leave matching players out of targeting
+                      if self.friends.active {
+                          let me = boxes.filter { abs($0.cx - W / 2) < 0.12 * W && $0.y2 > 0.45 * H }.max { $0.h < $1.h }
+                          self.friends.check(img, boxes, me: me, now: nowNG)
+                          let fr = self.friends, im = img
+                          let ign: (Box) -> Bool = { b in fr.friend(b, img: im, now: nowNG) != nil }
+                          fg.ignore = ign; sb.fight.ignore = ign
+                          if let ls = fr.lastSpotted, nowNG - ls.1 < 2 { info["friend"] = fr.display(ls.0) }
+                      } else { fg.ignore = nil; sb.fight.ignore = nil }
                       let prm = self.tuneOn ? self.tuner.current : self.baseParams
                       fg.p = prm; sb.fight.p = prm; inp.turnFull = prm.turnFull
                       let isSaitama = self.mode == "saitama"
@@ -786,7 +797,8 @@ jobs:
                       if let tg = arr(fb.seenTarget) { info["target"] = tg }
                       info["total_ms"] = Int((Date().timeIntervalSince1970 - arrived) * 1000)  // frame arrived -> buttons sent
                       let me = rect(fb.seenMe), tg = rect(fb.seenTarget)
-                      let line = "\(bState): \(bWhy)" + (acts.isEmpty ? "" : "   [\(acts)]")
+                      let fTxt = (info["friend"] as? String).map { "   (sparing \($0))" } ?? ""
+                      let line = "\(bState): \(bWhy)" + (acts.isEmpty ? "" : "   [\(acts)]") + fTxt
                       let now = Date().timeIntervalSince1970
                       let show = now - self.lastLine > 0.25 || !acts.isEmpty
                       if show { self.lastLine = now }
@@ -941,6 +953,14 @@ jobs:
                       HStack {
                           Toggle("Auto-tune", isOn: Binding(get: { settings.tuneOn }, set: { settings.tuneOn = $0; brain.setBot(bot, settings: settings) }))
                               .fixedSize().font(.caption)
+                          Toggle("Spare", isOn: Binding(get: { settings.friend1On }, set: { settings.friend1On = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          TextField("name", text: Binding(get: { settings.friend1 }, set: { settings.friend1 = $0; brain.setBot(bot, settings: settings) }))
+                              .font(.caption).autocorrectionDisabled().textInputAutocapitalization(.never).frame(width: 90)
+                          Toggle("Spare", isOn: Binding(get: { settings.friend2On }, set: { settings.friend2On = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          TextField("name", text: Binding(get: { settings.friend2 }, set: { settings.friend2 = $0; brain.setBot(bot, settings: settings) }))
+                              .font(.caption).autocorrectionDisabled().textInputAutocapitalization(.never).frame(width: 90)
                           Toggle("Keep running in background", isOn: Binding(get: { bgRun },
                                  set: { bgRun = $0; KeepAlive.shared.set($0 && link.connected) }))
                               .fixedSize().font(.caption)
@@ -1371,6 +1391,8 @@ jobs:
               var lowSince: Double? = nil
               var lastSpam = 0.0
               var lastHit = -1e9
+              /// boxes to leave alone (friends) - set by the app each frame
+              var ignore: ((Box) -> Bool)? = nil
               private var sideStepAt = -1e9
               var hpHist: [(Double, Double)] = []
               var seekDir = 1.0
@@ -1581,7 +1603,7 @@ jobs:
                   let (me, othersAll) = split(boxes, W, H)
                   // nobody can be much taller than me on screen: giant boxes are ult/hit effects, not the enemy
                   let maxH = min(0.75 * H, myH.map { 2.2 * $0 * H } ?? 0.75 * H)
-                  let others = othersAll.filter { $0.h <= maxH }
+                  let others = othersAll.filter { $0.h <= maxH && !(ignore?($0) ?? false) }   // (ignore: my friends)
                   var t = pick(others, W, H, now)
                   // a different player far from the one I'm fighting: be sure before swinging the camera to it
                   if let c = t, let tg = target, now - targetSeen < 0.4 {
@@ -2071,6 +2093,171 @@ jobs:
           }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/Friends.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import Vision
+          import CoreGraphics
+
+          /// "Don't attack my friends": reads the name tag above each player (Vision text reading) and,
+          /// once a friend's tag was read a few times, also learns their outfit colours so they're still
+          /// known when the tag is too small to read. Friends are left out of targeting.
+          final class FriendSpotter {
+              private let q = DispatchQueue(label: "friends", qos: .utility)
+              private let lock = NSLock()
+              private var busy = false
+              private var lastCheck = 0.0
+              private var names: [String] = []                   // cleaned (lowercase letters/digits)
+              private var nameShown: [String: String] = [:]
+              /// recent tag reads: where (box centre/height, pixels) and when
+              private var seen: [(name: String, cx: Double, cy: Double, h: Double, t: Double)] = []
+              /// learned outfit colours per friend (average signature + how many reads)
+              private var looks: [String: (sig: [Double], n: Int)] = [:]
+              private(set) var lastSpotted: (String, Double)? = nil
+
+              static func clean(_ s: String) -> String {
+                  String(s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(Character.init))
+              }
+
+              func setNames(_ list: [String]) {
+                  lock.lock(); defer { lock.unlock() }
+                  let c = list.map { ($0, FriendSpotter.clean($0)) }.filter { $0.1.count >= 2 }
+                  let new = c.map { $0.1 }
+                  if new != names {
+                      names = new
+                      nameShown = Dictionary(c.map { ($0.1, $0.0) }, uniquingKeysWith: { a, _ in a })
+                      seen = []
+                      looks = looks.filter { new.contains($0.key) }
+                  }
+              }
+
+              var active: Bool { lock.lock(); defer { lock.unlock() }; return !names.isEmpty }
+
+              /// Kick off a tag read (about 3x a second) on up to 3 other players (biggest first).
+              func check(_ img: CGImage, _ boxes: [Box], me: Box?, now: Double) {
+                  lock.lock()
+                  if names.isEmpty || busy || now - lastCheck < 0.33 { lock.unlock(); return }
+                  busy = true; lastCheck = now
+                  let nm = names
+                  lock.unlock()
+                  let others = boxes.filter { b in me.map { !($0 === b) } ?? true }.sorted { $0.h > $1.h }.prefix(3)
+                  let W = Double(img.width), H = Double(img.height)
+                  q.async {
+                      var hits: [(String, Box)] = []
+                      for b in others {
+                          // name tag + its hp bar sit just above the head
+                          let r = CGRect(x: b.x1 - 0.9 * b.w, y: b.y1 - 0.75 * b.h, width: b.w * 2.8, height: 0.85 * b.h)
+                              .intersection(CGRect(x: 0, y: 0, width: W, height: H)).integral
+                          guard r.width >= 8, r.height >= 6, let crop = img.cropping(to: r) else { continue }
+                          let req = VNRecognizeTextRequest()
+                          req.recognitionLevel = .accurate
+                          req.usesLanguageCorrection = false
+                          req.customWords = nm
+                          req.minimumTextHeight = 0.05
+                          if KeepAlive.background { req.usesCPUOnly = true }
+                          try? VNImageRequestHandler(cgImage: crop, options: [:]).perform([req])
+                          read: for o in req.results ?? [] {
+                              for cand in o.topCandidates(3) {
+                                  let t = FriendSpotter.clean(cand.string)
+                                  if let n = nm.first(where: { FriendSpotter.matches(t, $0) }) { hits.append((n, b)); break read }
+                              }
+                          }
+                      }
+                      var sigs: [(String, [Double])] = []
+                      for (n, b) in hits { if let s = FriendSpotter.signature(img, b) { sigs.append((n, s)) } }
+                      self.lock.lock()
+                      for (n, b) in hits {
+                          self.seen.append((n, b.cx, b.cy, b.h, now))
+                          self.lastSpotted = (n, now)
+                      }
+                      for (n, s) in sigs {
+                          if let l = self.looks[n] {
+                              let k = min(Double(l.n), 20)
+                              self.looks[n] = (zip(l.sig, s).map { ($0 * k + $1) / (k + 1) }, l.n + 1)
+                          } else { self.looks[n] = (s, 1) }
+                      }
+                      self.seen = self.seen.filter { now - $0.t < 3 }
+                      self.busy = false
+                      self.lock.unlock()
+                  }
+              }
+
+              /// Is this box one of my friends? (name tag read near here lately, or their learned outfit)
+              func friend(_ b: Box, img: CGImage?, now: Double) -> String? {
+                  lock.lock()
+                  let recent = seen, lk = looks
+                  lock.unlock()
+                  if recent.isEmpty && lk.isEmpty { return nil }
+                  // tag read on (about) this same box in the last 1.5 s
+                  for s in recent.reversed() where now - s.t < 1.5 {
+                      let reach = max(s.h, b.h) * (0.8 + 1.5 * (now - s.t))
+                      if abs(s.cx - b.cx) < reach && abs(s.cy - b.cy) < reach && b.h > 0.5 * s.h && b.h < 2 * s.h { return s.name }
+                  }
+                  // outfit colours, once learned from 3+ tag reads
+                  guard let img = img, let sig = FriendSpotter.signature(img, b) else { return nil }
+                  var best: (String, Double)? = nil
+                  for (n, l) in lk where l.n >= 3 {
+                      let d = zip(l.sig, sig).map { abs($0 - $1) }.reduce(0, +)      // 0 = same, 2 = nothing alike
+                      if d < (best?.1 ?? 1e9) { best = (n, d) }
+                  }
+                  if let bst = best, bst.1 < 0.45 { return bst.0 }
+                  return nil
+              }
+
+              func display(_ n: String) -> String { lock.lock(); defer { lock.unlock() }; return nameShown[n] ?? n }
+
+              /// "Flame" read as "Flarne", "FIame"... : allow 1 wrong letter (2 for long names), or the tag containing it.
+              static func matches(_ t: String, _ n: String) -> Bool {
+                  if t.isEmpty { return false }
+                  if t == n || (n.count >= 4 && t.contains(n)) { return true }
+                  if abs(t.count - n.count) > 2 { return false }
+                  return lev(t, n) <= (n.count >= 7 ? 2 : (n.count >= 4 ? 1 : 0))
+              }
+
+              static func lev(_ a: String, _ b: String) -> Int {
+                  let a = Array(a), b = Array(b)
+                  var prev = Array(0...b.count)
+                  for i in 1...max(1, a.count) where !a.isEmpty {
+                      var cur = [i] + Array(repeating: 0, count: b.count)
+                      for j in 1...max(1, b.count) where !b.isEmpty {
+                          cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
+                      }
+                      prev = cur
+                  }
+                  return a.isEmpty ? b.count : prev[b.count]
+              }
+
+              /// Outfit colours of a player box: 12 hue bins (weighted by colour strength) + dark/mid/light greys,
+              /// normalised to sum 1. Middle of the box only (less background).
+              static func signature(_ img: CGImage, _ b: Box) -> [Double]? {
+                  let r = CGRect(x: b.x1 + 0.2 * b.w, y: b.y1 + 0.1 * b.h, width: 0.6 * b.w, height: 0.8 * b.h)
+                      .intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height)).integral
+                  guard r.width >= 4, r.height >= 6, let crop = img.cropping(to: r) else { return nil }
+                  let w = 16, h = 24
+                  var px = [UInt8](repeating: 0, count: w * h * 4)
+                  guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                            space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                  ctx.interpolationQuality = .low
+                  ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+                  var hist = [Double](repeating: 0, count: 15)
+                  for i in 0..<(w * h) {
+                      let R = Double(px[i * 4]) / 255, G = Double(px[i * 4 + 1]) / 255, B = Double(px[i * 4 + 2]) / 255
+                      let mx = max(R, G, B), mn = min(R, G, B), c = mx - mn
+                      if c > 0.15 && mx > 0.15 {
+                          var hue: Double
+                          if mx == R { hue = (G - B) / c } else if mx == G { hue = 2 + (B - R) / c } else { hue = 4 + (R - G) / c }
+                          hue = (hue / 6).truncatingRemainder(dividingBy: 1); if hue < 0 { hue += 1 }
+                          hist[min(11, Int(hue * 12))] += 1
+                      } else {
+                          hist[12 + (mx < 0.25 ? 0 : (mx < 0.6 ? 1 : 2))] += 1
+                      }
+                  }
+                  let s = hist.reduce(0, +)
+                  return s > 0 ? hist.map { $0 / s } : nil
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/KeepAlive.swift' <<'__TSBLINK_EOF__'
           import Foundation
           import AVFoundation
@@ -2326,6 +2513,12 @@ jobs:
               @Published var trainOn: Bool { didSet { save() } }
               @Published var ngSeq: String { didSet { save() } }          // buttons pressed when NEW GAME shows
               static let ngDefault = "SEL D A D U D A"
+              // friends the bot won't attack (their name tag text)
+              @Published var friend1On: Bool { didSet { save() } }
+              @Published var friend1: String { didSet { save() } }
+              @Published var friend2On: Bool { didSet { save() } }
+              @Published var friend2: String { didSet { save() } }
+              var friendNames: [String] { (friend1On ? [friend1] : []) + (friend2On ? [friend2] : []) }
 
               init() {
                   let d = UserDefaults.standard
@@ -2337,6 +2530,8 @@ jobs:
                   tuneOn = d.bool(forKey: "tuneOn")
                   trainOn = d.bool(forKey: "trainOn")
                   ngSeq = d.string(forKey: "ngSeq") ?? BotSettings.ngDefault
+                  friend1On = d.bool(forKey: "friend1On"); friend1 = d.string(forKey: "friend1") ?? "Flame"
+                  friend2On = d.bool(forKey: "friend2On"); friend2 = d.string(forKey: "friend2") ?? "Llun"
               }
               func save() {
                   UserDefaults.standard.set(turnFull, forKey: "turnFull")
@@ -2347,6 +2542,8 @@ jobs:
                   UserDefaults.standard.set(tuneOn, forKey: "tuneOn")
                   UserDefaults.standard.set(trainOn, forKey: "trainOn")
                   UserDefaults.standard.set(ngSeq, forKey: "ngSeq")
+                  UserDefaults.standard.set(friend1On, forKey: "friend1On"); UserDefaults.standard.set(friend1, forKey: "friend1")
+                  UserDefaults.standard.set(friend2On, forKey: "friend2On"); UserDefaults.standard.set(friend2, forKey: "friend2")
               }
           }
 
