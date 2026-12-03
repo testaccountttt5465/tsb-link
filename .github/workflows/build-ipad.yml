@@ -1219,7 +1219,7 @@ jobs:
                   "M1_EVERY": (0.25, 0.48), "BLOCK_TIME": (0.25, 0.65), "RUSH_GROW": (1.12, 1.6),
                   "TURN_GAIN": (0.09, 0.24), "RETREAT_HP": (0.06, 0.28), "turnFull": (25, 140),
               ]
-              static let keys = ["REACH_SIZE", "REACH_SIDE", "REACH_FRONT", "M1_EVERY", "BLOCK_TIME", "RUSH_GROW", "TURN_GAIN", "RETREAT_HP", "turnFull"]
+              static let keys = ["REACH_SIZE", "REACH_SIDE", "REACH_FRONT", "M1_EVERY", "BLOCK_TIME", "RUSH_GROW", "TURN_GAIN", "turnFull"]   // (RETREAT_HP: retreat is off)
 
               subscript(k: String) -> Double {
                   get {
@@ -1293,6 +1293,12 @@ jobs:
               static let SWITCH_FRAMES = 3        // a different far-away player must be picked this many frames in a row
               static let TURN_MAX_FAR = 85.0      // faster turn when the tracked enemy is far off to the side
               static let SIDE_DODGE_ON = true
+              static let RETREAT_ON = false        // backing away at low hp - off: it just lost the fight anyway
+              static let CLOSE_SIDE_SWING = true   // enemy right next to me but off to the side: swing WHILE turning
+              static let CLOSE_SIDE_SIZE = 0.85, CLOSE_SIDE_MAX = 1.7
+              static let MOVE_HIT_LOCK = 1.0       // s after I get hit: no moves (they came out mid-combo, got punished)
+              static let SIDE_STEP_ON = true       // enemy off to my side at mid range: side dash TOWARD it (like egg)
+              static let SIDE_STEP_EVERY = 2.5
               static let ULT_ON = true            // Garou: use Rampage (DPAD UP) when the bar is full
               static let READ_ACT_ON = false      // act on the enemy reader (watch-only until it's proven on enemies)
               static let READ_BLOCK_P = 0.80, READ_GUARD_P = 0.80
@@ -1365,6 +1371,7 @@ jobs:
               var lowSince: Double? = nil
               var lastSpam = 0.0
               var lastHit = -1e9
+              private var sideStepAt = -1e9
               var hpHist: [(Double, Double)] = []
               var seekDir = 1.0
               var state = "SEEK"
@@ -1533,6 +1540,7 @@ jobs:
                   let cur = hpHist.last!.1
                   if hpHist.contains(where: { now - $0.0 <= Cfg.HIT_WINDOW && Cfg.HIT_DROP <= $0.1 - cur && $0.1 - cur <= 0.4 }) {
                       lastHit = now
+                      m1s = 0                          // my string got broken
                   }
               }
 
@@ -1669,7 +1677,7 @@ jobs:
                   // almost dead: stay alive (health comes back slowly out of combat)
                   let hpNow = hpHist.last?.1 ?? 1.0
                   lowSince = hpNow < p.RETREAT_HP ? (lowSince ?? now) : nil
-                  let veryLow = lowSince != nil && now - lowSince! >= 0.5
+                  let veryLow = Cfg.RETREAT_ON && lowSince != nil && now - lowSince! >= 0.5
                   if veryLow, let t = t, closeEnemy || t.h >= 0.35 * unit, now >= busyUntil {
                       let rushing = thHist.count >= 3 && t.h >= 0.6 * unit && t.h >= p.RUSH_GROW * thHist[0].1
                       if Cfg.BLOCK_ON && rushing && now >= blockOk {
@@ -1778,9 +1786,13 @@ jobs:
                       if merged(me, W, H), let me = me, t.x1 < me.x2, me.x1 < t.x2, t.y1 < me.y2, me.y1 < t.y2 {
                           reach = true; creep = false
                       }
-                      lastSeenClose = reach
+                      let sideSwing = Cfg.CLOSE_SIDE_SWING && !reach && t.h >= Cfg.CLOSE_SIDE_SIZE * unit
+                          && abs(dx) <= Cfg.CLOSE_SIDE_MAX * unit && -0.6 * unit <= dfeet && dfeet <= 0.6 * unit
                       why = String(format: "enemy size %.2fx mine, side %.2f, front %.2f -> %@",
-                                   t.h / unit, abs(dx) / unit, -dfeet / unit, reach ? "IN REACH" : "too far")
+                                   t.h / unit, abs(dx) / unit, -dfeet / unit,
+                                   reach ? "IN REACH" : (sideSwing ? "right beside me - swing + turn" : "too far"))
+                      reach = reach || sideSwing
+                      lastSeenClose = reach
                   } else if merged(me, W, H) && (now - inReachAt < 3.0 || (target != nil && now - targetSeen < 1.5
                               && abs(target!.0 - mx) < 1.5 * unit)) {
                       reach = true
@@ -1811,7 +1823,8 @@ jobs:
                           blockOk = blockUntil + 0.6
                           return
                       }
-                      if m1s >= Cfg.M1S_BEFORE_MOVE && !guarding && (landing || !confirm) {
+                      if now - lastHit < Cfg.MOVE_HIT_LOCK { why += " | just got hit - no moves" }
+                      if m1s >= Cfg.M1S_BEFORE_MOVE && !guarding && (landing || !confirm) && now - lastHit >= Cfg.MOVE_HIT_LOCK {
                           var ready: [String: Bool] = [:]
                           for (k, _) in moves where !(Cfg.ENEMY_DOWN_ON && k == stompKey) { ready[k] = moveReady(k, now) }
                           var pickK: String? = nil
@@ -1868,6 +1881,18 @@ jobs:
                       let facing = abs(err) < Cfg.WALK_MAX_ANGLE * W
                       let level = t.y2 - feet > 0.6 * unit
                       if level { why += " | it's beside/behind me - turning, not walking" }
+                      let sxU = (t.cx - mx) / unit, frU = -(t.y2 - feet) / unit, szU = t.h / unit
+                      if Cfg.SIDE_STEP_ON && szU >= 0.45 && szU <= 1.1 && abs(sxU) >= 0.6 && abs(sxU) <= 3.0
+                          && frU >= -0.3 && frU <= 1.8 && now >= dashReady && now - sideStepAt >= Cfg.SIDE_STEP_EVERY
+                          && now - lastHit > 0.5 && combo == nil && now >= busyUntil {
+                          walkTo(false)
+                          inp.sideDash(sxU > 0 ? 1 : -1)          // toward it
+                          dashReady = now + Cfg.DASH_CD
+                          sideStepAt = now
+                          state = "SIDE STEP"
+                          why = "enemy off to my \(sxU > 0 ? "right" : "left") - side dash toward it"
+                          return
+                      }
                       walkTo(facing && !level)
                       let ahead = facing && abs(t.cx - mx) < 0.5 * unit && t.y2 < feet - 0.8 * unit
                           && Cfg.DASH_MIN <= t.h / unit && t.h / unit <= Cfg.DASH_MAX
@@ -2803,7 +2828,7 @@ jobs:
                           if !isCol(x, y) { x += 1; continue }
                           let s = x
                           var sawGrey = false
-                          while x < W && (isCol(x, y) || isGrey(x, y)) { if isGrey(x, y) { sawGrey = true }; x += 1 }
+                          while x < W && (isCol(x, y) || isGreyStrict(x, y)) { if isGreyStrict(x, y) { sawGrey = true }; x += 1 }
                           let len = x - s
                           if len >= minLen && (sawGrey || len >= minLen) && len > (bestRun.map { $0.2 - $0.1 } ?? 0) {
                               bestRun = (y, s, x)
@@ -2825,11 +2850,19 @@ jobs:
                   let mx = max(r, g, b), mn = min(r, g, b)
                   return mx > 110 && (mx - mn) * 255 > 110 * mx
               }
-              private func isGrey(_ x: Int, _ y: Int) -> Bool {
+              /// finding the bar the first time: only its usual grey, so it can't lock onto a grey wall
+              private func isGreyStrict(_ x: Int, _ y: Int) -> Bool {
                   let (r, g, b) = px(x, y)
                   return abs(r - 85) < 18 && abs(g - 86) < 18 && abs(b - 95) < 18
               }
+              private func isGrey(_ x: Int, _ y: Int) -> Bool {
+                  // the empty part is see-through grey: darker over a black sky (moon map), lighter over snow
+                  let (r, g, b) = px(x, y)
+                  let mx = max(r, g, b), mn = min(r, g, b), avg = (r + g + b) / 3
+                  return mx - mn < 28 && avg > 50 && avg < 135
+              }
 
+              private var hpLast: Double? = nil
               private func barFill(_ y: Int, _ x0: Int, _ x1: Int) -> Double? {
                   guard y >= 0, y < H, x1 > x0 else { return nil }
                   var col = 0, grey = 0, fill = 0
@@ -2842,7 +2875,10 @@ jobs:
                       else if isGrey(x, y) { grey += 1; ended = true }
                   }
                   if Double(col + grey) < 0.8 * Double(n) { return nil }
-                  return Double(fill) / Double(n)
+                  // all grey: a grey wall behind the bar looks like an empty bar - only 0 hp if I was already low
+                  if fill < 2 { return (hpLast ?? 1) < 0.3 ? 0 : nil }
+                  hpLast = Double(fill) / Double(n)
+                  return hpLast
               }
           }
 
