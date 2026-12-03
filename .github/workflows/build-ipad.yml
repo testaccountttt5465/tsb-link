@@ -601,6 +601,7 @@ jobs:
               private var ngTapped = 0.0
               private var ngSeq = BotSettings.ngDefault
               private var ngAuto = true
+              private var ngTap = false
               private var seqUntil = 0.0
               static let padKeys: [String: Int] = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10,
                                                    "SEL": 11, "BACK": 11, "START": 12, "U": 17, "R": 18, "D": 19, "L": 20]
@@ -655,11 +656,12 @@ jobs:
               func setBot(_ on: Bool, settings: BotSettings) {
                   let tf = settings.turnFull, mb = settings.moveButtons
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
-                  let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto
+                  let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto, nt = settings.ngTap
                   self.friends.setNames(settings.friendNames)
                   q.async {
                       self.ngSeq = ns
                       self.ngAuto = na
+                      self.ngTap = nt
                       self.baseParams.turnFull = tf
                       if tOn && !self.tuneOn { self.tuner.start(from: self.baseParams) }
                       self.tuneOn = tOn
@@ -737,6 +739,16 @@ jobs:
                       if self.ngAuto, ngSeen, nowNG - self.ngTapped > 8 {
                           self.ngTapped = nowNG
                           self.ngFinder.tapped()
+                          if self.ngTap, let pt = self.ngFinder.button {
+                              // touch the button where the text was read (TV touch service), then no B for 10 s
+                              inp.release()
+                              inp.send(String(format: "T %.4f %.4f", Double(pt.x), Double(pt.y)))
+                              inp.noBUntil = max(inp.noBUntil, nowNG + 10)
+                              self.seqUntil = nowNG + 1.0
+                              info["new_game"] = 2
+                              DispatchQueue.main.async { self.botLine = "NEW GAME seen - tapping it" }
+                              return
+                          }
                           self.pressNewGame()
                           info["new_game"] = 1
                           let sq = self.ngSeq
@@ -943,6 +955,8 @@ jobs:
                       }
                       HStack {
                           Toggle("Auto NEW GAME", isOn: Binding(get: { settings.ngAuto }, set: { settings.ngAuto = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          Toggle("tap it", isOn: Binding(get: { settings.ngTap }, set: { settings.ngTap = $0; brain.setBot(bot, settings: settings) }))
                               .fixedSize().font(.caption)
                           Text("buttons:").font(.caption)
                           TextField(BotSettings.ngDefault, text: Binding(get: { settings.ngSeq },
@@ -2519,7 +2533,8 @@ jobs:
               @Published var tuneOn: Bool { didSet { save() } }
               @Published var trainOn: Bool { didSet { save() } }
               @Published var ngSeq: String { didSet { save() } }
-              @Published var ngAuto: Bool { didSet { save() } }           // press the NEW GAME buttons by itself          // buttons pressed when NEW GAME shows
+              @Published var ngAuto: Bool { didSet { save() } }           // press the NEW GAME buttons by itself
+              @Published var ngTap: Bool { didSet { save() } }            // tap the button on the TV screen instead of buttons          // buttons pressed when NEW GAME shows
               static let ngDefault = "SEL D A D U D A"
               // friends the bot won't attack (their name tag text)
               @Published var friend1On: Bool { didSet { save() } }
@@ -2539,6 +2554,7 @@ jobs:
                   trainOn = d.bool(forKey: "trainOn")
                   ngSeq = d.string(forKey: "ngSeq") ?? BotSettings.ngDefault
                   ngAuto = d.object(forKey: "ngAuto") == nil ? true : d.bool(forKey: "ngAuto")
+                  ngTap = d.bool(forKey: "ngTap")
                   friend1On = d.bool(forKey: "friend1On"); friend1 = d.string(forKey: "friend1") ?? "Flame"
                   friend2On = d.bool(forKey: "friend2On"); friend2 = d.string(forKey: "friend2") ?? "Llun"
               }
@@ -2552,6 +2568,7 @@ jobs:
                   UserDefaults.standard.set(trainOn, forKey: "trainOn")
                   UserDefaults.standard.set(ngSeq, forKey: "ngSeq")
                   UserDefaults.standard.set(ngAuto, forKey: "ngAuto")
+                  UserDefaults.standard.set(ngTap, forKey: "ngTap")
                   UserDefaults.standard.set(friend1On, forKey: "friend1On"); UserDefaults.standard.set(friend1, forKey: "friend1")
                   UserDefaults.standard.set(friend2On, forKey: "friend2On"); UserDefaults.standard.set(friend2, forKey: "friend2")
               }
