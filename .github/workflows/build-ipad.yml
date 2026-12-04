@@ -2088,7 +2088,18 @@ jobs:
                           }
                           return
                       }
-                      if abs(tx - mx) < 0.6 * unit && th > 0.55 * unit {
+                      let tFeet = tg.1 + th / 2
+                      if abs(tx - mx) < 0.6 * unit && th > 0.55 * unit && tFeet - feet > 0.5 * unit {
+                          // it was BEHIND me (closer to the camera) and vanished: it dashed past / through me
+                          walkTo(false)
+                          state = "LOST"
+                          seekDir = behindSide
+                          why = "it went behind me and vanished - turning around"
+                          inp.turn(seekDir * Cfg.BEHIND_TURN)
+                          turned(seekDir * Cfg.BEHIND_TURN, W)
+                          return
+                      }
+                      if abs(tx - mx) < 0.6 * unit && th > 0.55 * unit && now - targetSeen < 0.8 {
                           walkTo(false)
                           state = "ATTACK"
                           why = "enemy merged into my box - swinging"
