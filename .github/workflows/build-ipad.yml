@@ -603,6 +603,7 @@ jobs:
               private var ngAuto = true
               private var ngTap = false
               private var ngFreeze = false
+              private var copyEgg = false
               private var frozeReleased = false
               private var seqUntil = 0.0
               static let padKeys: [String: Int] = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10,
@@ -658,13 +659,14 @@ jobs:
               func setBot(_ on: Bool, settings: BotSettings) {
                   let tf = settings.turnFull, mb = settings.moveButtons
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
-                  let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto, nt = settings.ngTap, nf = settings.ngFreeze
+                  let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto, nt = settings.ngTap, nf = settings.ngFreeze, ce = settings.copyEgg
                   self.friends.setNames(settings.friendNames)
                   q.async {
                       self.ngSeq = ns
                       self.ngAuto = na
                       self.ngTap = nt
                       self.ngFreeze = nf
+                      self.copyEgg = ce
                       self.baseParams.turnFull = tf
                       if tOn && !self.tuneOn { self.tuner.start(from: self.baseParams) }
                       self.tuneOn = tOn
@@ -778,6 +780,7 @@ jobs:
                       } else { fg.ignore = nil; sb.fight.ignore = nil }
                       let prm = self.tuneOn ? self.tuner.current : self.baseParams
                       fg.p = prm; sb.fight.p = prm; inp.turnFull = prm.turnFull
+                      fg.copyOn = self.copyEgg
                       let isSaitama = self.mode == "saitama"
                       let fb = isSaitama ? sb.fight : fg
                       if isSaitama { sb.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
@@ -966,6 +969,8 @@ jobs:
                           Spacer()
                       }
                       HStack {
+                          Toggle("Copy egg", isOn: Binding(get: { settings.copyEgg }, set: { settings.copyEgg = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
                           Toggle("Freeze 10s", isOn: Binding(get: { settings.ngFreeze }, set: { settings.ngFreeze = $0; brain.setBot(bot, settings: settings) }))
                               .fixedSize().font(.caption)
                           Toggle("Auto NEW GAME", isOn: Binding(get: { settings.ngAuto }, set: { settings.ngAuto = $0; brain.setBot(bot, settings: settings) }))
@@ -1226,6 +1231,62 @@ jobs:
           }
           __TSBLINK_EOF__
           mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/EggPolicy.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+
+          /// "Copy egg": a small net trained on egg's own fights (fight recorder clips). Given what the bot
+          /// sees (enemy size/side/distance + how they move, enemy action reader, my hp, my last actions) it
+          /// gives the chance egg would start each action in the next 0.2 s.
+          final class EggPolicy {
+              static let shared = EggPolicy()
+              let acts: [String]
+              let feats: [String]
+              private let mu: [Double], sd: [Double]
+              private let layers: [(w: [[Double]], b: [Double])]
+              let ok: Bool
+
+              private init() {
+                  guard let data = EggWeights.json.data(using: .utf8),
+                        let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let acts = j["acts"] as? [String], let feats = j["feats"] as? [String],
+                        let mu = j["mu"] as? [Double], let sd = j["sd"] as? [Double],
+                        let ls = j["layers"] as? [[String: Any]] else {
+                      acts = []; feats = []; mu = []; sd = []; layers = []; ok = false; return
+                  }
+                  var L: [(w: [[Double]], b: [Double])] = []
+                  for l in ls {
+                      guard let w = l["W"] as? [[Double]], let b = l["b"] as? [Double] else { continue }
+                      L.append((w, b))
+                  }
+                  self.acts = acts; self.feats = feats; self.mu = mu; self.sd = sd; self.layers = L
+                  ok = !L.isEmpty && mu.count == feats.count
+              }
+
+              func probs(_ x: [Double]) -> [Double] {
+                  guard ok, x.count == mu.count else { return [] }
+                  var h = (0..<x.count).map { (x[$0] - mu[$0]) / sd[$0] }
+                  for (i, l) in layers.enumerated() {
+                      var o = l.b
+                      for r in 0..<l.w.count {
+                          var acc = o[r]
+                          let row = l.w[r]
+                          for c in 0..<row.count { acc += row[c] * h[c] }
+                          o[r] = acc
+                      }
+                      h = i < layers.count - 1 ? o.map { max(0, $0) } : o
+                  }
+                  let m = h.max() ?? 0
+                  let e = h.map { exp($0 - m) }
+                  let s = e.reduce(0, +)
+                  return e.map { $0 / s }
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/EggWeights.swift' <<'__TSBLINK_EOF__'
+          enum EggWeights { static let json = "{}" }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
           cat > 'ipad/Sources/FightBrain.swift' <<'__TSBLINK_EOF__'
           import Foundation
           import CoreGraphics
@@ -1240,11 +1301,15 @@ jobs:
               func release()
               func retreat(_ side: Double)         // walk away from the enemy (side: -1 = away to the left)
               func sideDash(_ dir: Double)         // dash left (-1) / right (+1)
+              func backDash()
+              func jump()
           }
 
           extension BotInput {
               func retreat(_ side: Double) {}
               func sideDash(_ dir: Double) {}
+              func backDash() {}
+              func jump() {}
           }
 
           final class Box {
@@ -1410,7 +1475,16 @@ jobs:
               var pressed: [String: Double] = [:]
               var readerOk = false
               var counterReady = 0.0
-              var dashReady = 0.0
+              var dashReady = 0.0 { didSet { if dashReady > oldValue { tDash = last ?? 0 } } }
+              // ---- "copy egg" mode: history the policy net looks at ----
+              var copyOn = false
+              var tDash = -1e9, tSdash = -1e9, tBlockOn = -1e9, tBlockOff = -1e9, tJump = -1e9
+              var m1Times: [Double] = []
+              var dropLog: [(Double, Double)] = []
+              var geoHist: [(Double, Double, Double, Double)?] = []   // (t, size, |side|, front) per step, nil = not seen
+              var geoT: [Double] = []
+              var eaHist: [(Double, Double)] = []                      // (t, attack+move)
+              var copyNext = 0.0, copyBlockUntil = 0.0
               var chaseSince: Double? = nil
               var chaseLast = -1e9
               var busyUntil = 0.0
@@ -1596,6 +1670,8 @@ jobs:
                   if v == nil {
                       if hpHist.isEmpty || now - hpHist.last!.0 > 1.5 { v = 1.0 } else { return }
                   }
+                  if let pv = hpHist.last?.1, 0.02 < pv - v!, pv - v! < 0.4 { dropLog.append((now, pv - v!)) }
+                  dropLog = dropLog.filter { now - $0.0 <= 3.0 }
                   hpHist = hpHist.filter { now - $0.0 <= 2.0 } + [(now, v!)]
                   let cur = hpHist.last!.1
                   if hpHist.contains(where: { now - $0.0 <= Cfg.HIT_WINDOW && Cfg.HIT_DROP <= $0.1 - cur && $0.1 - cur <= 0.4 }) {
@@ -1690,6 +1766,14 @@ jobs:
                       target = (t.cx, t.cy, t.h); targetSeen = now
                       seekDir = t.cx >= W / 2 ? 1 : -1
                   }
+
+                  // history for copy mode (kept always so switching it on mid-fight works)
+                  geoT.append(now)
+                  if let t = t { geoHist.append((now, t.h / unit, abs(t.cx - mx) / unit, -(t.y2 - feet) / unit)) } else { geoHist.append(nil) }
+                  while let f = geoT.first, now - f > 1.2 { geoT.removeFirst(); geoHist.removeFirst() }
+                  if let ea = enemyAct { eaHist.append((now, ea[1] + ea[2])) }
+                  eaHist = eaHist.filter { now - $0.0 <= 0.35 }
+                  if copyOn, let t = t, copyStep(t, unit: unit, mx: mx, feet: feet, W: W, H: H, now: now) { return }
 
                   let closeEnemy = (t != nil && t!.h >= 0.5 * unit) || (t == nil && lastSeenClose && now - targetSeen < 1.5)
 
@@ -2104,8 +2188,99 @@ jobs:
                   inp.walk(on)
               }
 
+              /// Copy egg: when I'm fighting someone up close, egg's net picks the actions (5x a second);
+              /// camera + walking in stay with the normal code. Returns true when it handled this frame.
+              func copyStep(_ t: Box, unit: Double, mx: Double, feet: Double, W: Double, H: Double, now: Double) -> Bool {
+                  let pol = EggPolicy.shared
+                  guard pol.ok else { return false }
+                  let size = t.h / unit, side = abs(t.cx - mx) / unit, front = -(t.y2 - feet) / unit
+                  if size < 0.4 || front > 3.0 { if blocking && now >= copyBlockUntil { blockSet(false) }; return false }
+                  // hold a chosen block for its time
+                  if blocking && now < copyBlockUntil {
+                      walkTo(false)
+                      aim(t.cx - mx, W, gain: 0.5, follow: follow(W))
+                      state = "COPY BLOCK"; why = "copying egg - blocking"
+                      return true
+                  }
+                  if blocking { blockSet(false) }
+                  aim(t.cx - mx, W, gain: abs(t.cx - mx) > Cfg.BESIDE_SIDE * unit ? Cfg.BESIDE_GAIN : 0.5, follow: follow(W))
+                  walkTo(size < 0.62)
+                  state = "COPY"
+                  if now < busyUntil || now < copyNext { why = "copying egg"; return true }
+                  copyNext = now + 0.2
+                  // features (same order as training)
+                  let old = zip(geoT, geoHist).first(where: { now - $0.0 <= 0.3 })?.1 ?? nil
+                  let seen = geoHist.isEmpty ? 1.0 : Double(geoHist.filter { $0 != nil }.count) / Double(geoHist.count)
+                  func since(_ x: Double) -> Double { min(3, max(0, now - x)) }
+                  let hp = hpHist.last?.1 ?? 1.0
+                  let d05 = dropLog.filter { now - $0.0 < 0.5 }.map { $0.1 }.reduce(0, +)
+                  let d15 = dropLog.filter { now - $0.0 < 1.5 }.map { $0.1 }.reduce(0, +)
+                  let ultFull = (ui?.ult ?? 0) >= 0.985 ? 1.0 : 0.0
+                  let tMove = ["1", "2", "3"].compactMap { pressed[$0] }.max() ?? -1e9
+                  var ep = [Double](repeating: 0, count: 7)
+                  if size >= 0.5, let ea = enemyAct, ea.count == 7 { ep = ea }
+                  let sw = eaHist.map { $0.1 }.max() ?? 0
+                  let x: [Double] = [size, side, front,
+                                     old.map { size - $0.1 } ?? 0, old.map { side - $0.2 } ?? 0, old.map { front - $0.3 } ?? 0,
+                                     seen, hp, d05, d15, since(dropLog.last?.0 ?? -1e9), ultFull, since(lastRise),
+                                     since(lastM1 > 0 ? lastM1 : -1e9), since(tSdash), since(tDash), since(tBlockOn), since(tBlockOff),
+                                     since(pressed[Cfg.COUNTER_KEY] ?? -1e9), since(tJump), since(tMove),
+                                     Double(m1Times.filter { now - $0 < 1.5 }.count), blocking ? 1 : 0, walking ? 1 : 0, 0] + ep + [sw]
+                  var p = pol.probs(x)
+                  guard p.count == pol.acts.count else { return false }
+                  // what can't be done right now
+                  for (i, a) in pol.acts.enumerated() {
+                      switch a {
+                      case "sdash_to", "sdash_away", "fdash", "bdash": if now < dashReady { p[i] = 0 }
+                      case "mv1": if !moveReady("1", now) { p[i] = 0 }
+                      case "mv2": if !moveReady("2", now) { p[i] = 0 }
+                      case "mv3": if !moveReady("3", now) { p[i] = 0 }
+                      case "counter": if slotRed(Cfg.COUNTER_KEY) { p[i] = 0 }
+                      case "M1": if now - lastM1 < p_m1() { p[i] = 0 }
+                      default: break
+                      }
+                  }
+                  let s = p.reduce(0, +)
+                  guard s > 0 else { return true }
+                  var r = Double.random(in: 0..<s), k = 0
+                  for i in 0..<p.count { r -= p[i]; if r <= 0 { k = i; break } }
+                  let a = pol.acts[k]
+                  let dir: Double = t.cx >= mx ? 1 : -1
+                  switch a {
+                  case "M1":
+                      if m1s == 0 || now - lastM1 > 1.5 { stringStart = now }
+                      m1(now)
+                  case "sdash_to", "sdash_away":
+                      walkTo(false)
+                      inp.sideDash(a == "sdash_to" ? dir : -dir)
+                      dashReady = now + Cfg.DASH_CD; tSdash = now
+                  case "fdash":
+                      walkTo(true); inp.key("q"); dashReady = now + Cfg.DASH_CD
+                  case "bdash":
+                      walkTo(false); inp.backDash(); dashReady = now + Cfg.DASH_CD
+                  case "block":
+                      walkTo(false); blockSet(true)
+                      let q = Double.random(in: 0..<1)
+                      copyBlockUntil = now + (q < 0.25 ? 0.3 : (q < 0.75 ? 0.55 : 1.2))   // egg's block lengths
+                  case "counter":
+                      inp.key(Cfg.COUNTER_KEY); pressed[Cfg.COUNTER_KEY] = now
+                  case "jump":
+                      inp.jump(); tJump = now
+                  case "mv1", "mv2", "mv3":
+                      let key = String(a.last!)
+                      pressMove(key, moves.first(where: { $0.0 == key })?.1 ?? 17, now)
+                      busyUntil = now + Cfg.MOVE_PAUSE
+                  default:
+                      break
+                  }
+                  why = "copying egg: " + (a == "none" ? "wait" : a) + String(format: " (%.0f%%)", 100 * p[k] / s)
+                  return true
+              }
+              private func p_m1() -> Double { 0.2 }
+
               func blockSet(_ on: Bool) {
                   if on != blocking {
+                      if on { tBlockOn = last ?? 0 } else { tBlockOff = last ?? 0 }
                       inp.hold(Cfg.BLOCK_KEY, on)
                       blocking = on
                   }
@@ -2116,6 +2291,7 @@ jobs:
                   inp.click()
                   lastM1 = now
                   m1s += 1
+                  m1Times = m1Times.filter { now - $0 < 2 } + [now]
               }
 
               func isFlat(_ me: Box?) -> Bool { me != nil && me!.w > 1.15 * me!.h }
@@ -2568,6 +2744,7 @@ jobs:
               @Published var ngAuto: Bool { didSet { save() } }           // press the NEW GAME buttons by itself
               @Published var ngTap: Bool { didSet { save() } }            // tap the button on the TV screen instead of buttons
               @Published var ngFreeze: Bool { didSet { save() } }         // NEW GAME seen: do nothing at all for 10 s
+              @Published var copyEgg: Bool { didSet { save() } }          // fight with egg's learned habits (Garou)
               static let ngDefault = "SEL D A D U D A"
               // friends the bot won't attack (their name tag text)
               @Published var friend1On: Bool { didSet { save() } }
@@ -2589,6 +2766,7 @@ jobs:
                   ngAuto = d.object(forKey: "ngAuto") == nil ? true : d.bool(forKey: "ngAuto")
                   ngTap = d.bool(forKey: "ngTap")
                   ngFreeze = d.bool(forKey: "ngFreeze")
+                  copyEgg = d.bool(forKey: "copyEgg")
                   friend1On = d.bool(forKey: "friend1On"); friend1 = d.string(forKey: "friend1") ?? "Flame"
                   friend2On = d.bool(forKey: "friend2On"); friend2 = d.string(forKey: "friend2") ?? "Llun"
               }
@@ -2604,6 +2782,7 @@ jobs:
                   UserDefaults.standard.set(ngAuto, forKey: "ngAuto")
                   UserDefaults.standard.set(ngTap, forKey: "ngTap")
                   UserDefaults.standard.set(ngFreeze, forKey: "ngFreeze")
+                  UserDefaults.standard.set(copyEgg, forKey: "copyEgg")
                   UserDefaults.standard.set(friend1On, forKey: "friend1On"); UserDefaults.standard.set(friend1, forKey: "friend1")
                   UserDefaults.standard.set(friend2On, forKey: "friend2On"); UserDefaults.standard.set(friend2, forKey: "friend2")
               }
@@ -2668,15 +2847,21 @@ jobs:
               func retreat(_ side: Double) { retreatSide = side; acts.append("retreat") }
 
               /// Side dash: push the stick sideways first (the dash goes where the stick points), then Y.
-              private var sideUntil = 0.0, sideDir = 0.0
+              private var sideUntil = 0.0, sideDir = 0.0, sideY = 0.0
               func sideDash(_ dir: Double) {
-                  sideDir = dir >= 0 ? 1 : -1
-                  sideUntil = Date().timeIntervalSince1970 + 0.2
-                  send(String(format: "S %.3f 0.000 %.3f 0.000", sideDir, rxPrev))
-                  lastSent = ""
-                  tap("Y")
+                  dirDash(dir >= 0 ? 1 : -1, 0)
                   acts.append(sideDir > 0 ? "SIDE DASH right" : "SIDE DASH left")
               }
+              /// dash any way: stick (x right, y BACK = +1) first, then Y
+              private func dirDash(_ x: Double, _ y: Double) {
+                  sideDir = x; sideY = y
+                  sideUntil = Date().timeIntervalSince1970 + 0.2
+                  send(String(format: "S %.3f %.3f %.3f 0.000", x, y, rxPrev))
+                  lastSent = ""
+                  tap("Y")
+              }
+              func backDash() { dirDash(0, 1); acts.append("BACK DASH") }
+              func jump() { tap("A"); acts.append("JUMP") }
               private var rxPrev = 0.0
 
               /// Set by the Saitama brain: left stick for this frame only (overrides walking).
@@ -2696,7 +2881,7 @@ jobs:
               func frameDone(state: String) {
                   var lx = 0.0, ly = 0.0
                   if Date().timeIntervalSince1970 < sideUntil {
-                      lx = sideDir; ly = 0
+                      lx = sideDir; ly = sideY
                       stickOverride = nil
                   } else if let o = stickOverride {
                       lx = o.0; ly = o.1
@@ -2710,7 +2895,7 @@ jobs:
                       }
                   } else if let side = retreatSide {
                       lx = 0.6 * side; ly = 0.8                  // back and away
-                  } else if (state == "ATTACK" || state == "ENEMY DOWN"), let a = aim {
+                  } else if (state == "ATTACK" || state == "ENEMY DOWN" || state.hasPrefix("COPY")), let a = aim {
                       // no shift lock on controller: punches go where the CHARACTER faces, so keep a light
                       // push on the stick toward the enemy - it turns me to face it (and creeps in a little)
                       let n = max(1e-6, (a.0 * a.0 + a.1 * a.1).squareRoot())
