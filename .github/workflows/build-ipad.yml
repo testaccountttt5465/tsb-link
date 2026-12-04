@@ -1636,8 +1636,25 @@ jobs:
                           && abs(o.cx - b.cx) < 3 * b.h && abs(o.cy - b.cy) < 1.5 * b.h }.count >= 2
                   }
                   others = others.filter { !display($0) }
-                  if let m = me { learnMe(m, others, W, H) }
+                  if let m = me { learnMe(m, others, W, H); noMeSince = nil } else { relearnCheck(boxes, W, H) }
                   return (me, others)
+              }
+
+              /// My learned size/spot can go wrong (learned while spectating / zoomed out); then my real box never
+              /// matches and everything breaks (PC black boxes: learned 63 px, real ~200 px). Missing for 2 s while a
+              /// player box sits where I'd be -> forget and learn me again.
+              var noMeSince: Double? = nil
+              func relearnCheck(_ boxes: [Box], _ W: Double, _ H: Double) {
+                  guard myH != nil else { return }
+                  let now = Date().timeIntervalSince1970
+                  guard let s0 = noMeSince else { noMeSince = now; return }
+                  if now - s0 < 2.0 { return }
+                  if boxes.contains(where: { abs($0.cx - W / 2) < 0.12 * W && $0.cy > 0.4 * H && $0.w <= $0.h }) {
+                      myH = nil; myW = nil; feetY = nil
+                      spot = [Cfg.SELF_SPOT.0, Cfg.SELF_SPOT.1]
+                      first = []; zbuf = []
+                      noMeSince = nil
+                  }
               }
 
               func learnMe(_ me: Box, _ others: [Box], _ W: Double, _ H: Double) {
@@ -1645,6 +1662,7 @@ jobs:
                   zoomCheck(me, others, W, H)
                   if !alone || me.conf < 0.6 || me.w > 1.0 * me.h { return }
                   guard let mh = myH, let mw = myW, let fy = feetY else {
+                      if abs(me.cx / W - 0.5) > 0.12 { return }       // the camera follows me: I'm in the middle
                       first.append([me.cx / W, me.y2 / H, me.w / W, me.h / H, me.cy / H])
                       if first.count >= 8 { setSelf(first) }
                       return
