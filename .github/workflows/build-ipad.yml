@@ -2223,12 +2223,24 @@ jobs:
                   var ep = [Double](repeating: 0, count: 7)
                   if size >= 0.5, let ea = enemyAct, ea.count == 7 { ep = ea }
                   let sw = eaHist.map { $0.1 }.max() ?? 0
-                  let x: [Double] = [size, side, front,
-                                     old.map { size - $0.1 } ?? 0, old.map { side - $0.2 } ?? 0, old.map { front - $0.3 } ?? 0,
-                                     seen, hp, d05, d15, since(dropLog.last?.0 ?? -1e9), ultFull, since(lastRise),
-                                     since(lastM1 > 0 ? lastM1 : -1e9), since(tSdash), since(tDash), since(tBlockOn), since(tBlockOff),
-                                     since(pressed[Cfg.COUNTER_KEY] ?? -1e9), since(tJump), since(tMove),
-                                     Double(m1Times.filter { now - $0 < 1.5 }.count), blocking ? 1 : 0, walking ? 1 : 0, 0] + ep + [sw]
+                  var x: [Double] = [size, side, front]
+                  let dS: Double = old.map { size - $0.1 } ?? 0
+                  let dSi: Double = old.map { side - $0.2 } ?? 0
+                  let dF: Double = old.map { front - $0.3 } ?? 0
+                  x += [dS, dSi, dF, seen, hp, d05, d15]
+                  let sHit: Double = since(dropLog.last?.0 ?? -1e9)
+                  let sRise: Double = since(lastRise)
+                  x += [sHit, ultFull, sRise]
+                  let sM1: Double = since(lastM1 > 0 ? lastM1 : -1e9)
+                  x += [sM1, since(tSdash), since(tDash), since(tBlockOn), since(tBlockOff)]
+                  let sCounter: Double = since(pressed[Cfg.COUNTER_KEY] ?? -1e9)
+                  x += [sCounter, since(tJump), since(tMove)]
+                  let nM1: Double = Double(m1Times.filter { now - $0 < 1.5 }.count)
+                  let bl: Double = blocking ? 1 : 0
+                  let wk: Double = walking ? 1 : 0
+                  x += [nM1, bl, wk, 0]
+                  x += ep
+                  x.append(sw)
                   var p = pol.probs(x)
                   guard p.count == pol.acts.count else { return false }
                   // what can't be done right now
@@ -3451,6 +3463,7 @@ jobs:
       - name: Package IPA
         run: |
           APP=ipad/build/Build/Products/Release-iphoneos/TSBLink.app
+          test -f "$APP/TSBLink" || { echo "::error::no app binary - the Swift build failed"; exit 1; }
           cp -R rblx-yolo-orca.mlmodelc "$APP/"
           cp -R tsb_action.mlmodelc "$APP/"
           ls "$APP"
