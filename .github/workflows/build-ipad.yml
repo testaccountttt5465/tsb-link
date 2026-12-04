@@ -1353,7 +1353,10 @@ jobs:
               static let CLOSE_SIDE_SIZE = 0.85, CLOSE_SIDE_MAX = 1.7
               static let MOVE_HIT_LOCK = 1.0       // s after I get hit: no moves (they came out mid-combo, got punished)
               static let SIDE_STEP_ON = true       // enemy off to my side at mid range: side dash TOWARD it (like egg)
-              static let SIDE_STEP_EVERY = 2.5
+              static let SIDE_STEP_EVERY = 1.8     // egg vs Flame (19 min): ~29 dashes/min, the bot did ~9
+              static let SIDE_STEP_TOWARD = 0.6    // ...and only ~56% of side dashes went toward the enemy's side: mix it up
+              static let POKE_MOVE_ON = true       // egg pokes 1-3 M1s then side dashes (M1 -> side dash 154x, M1 -> block 57x);
+              static let POKE_DASH_P = 0.7         // the bot swung ~78 M1/min into trades. Not landing -> dash out (70%) or guard
               static let ULT_ON = true            // Garou: use Rampage (DPAD UP) when the bar is full
               static let READ_ACT_ON = false      // act on the enemy reader (watch-only until it's proven on enemies)
               static let READ_BLOCK_P = 0.80, READ_GUARD_P = 0.80
@@ -1873,8 +1876,22 @@ jobs:
                       let confirm = Cfg.COMBOS_ON && ultKnown
                       let landing = now - lastRise < 0.7
                       if confirm { why += landing ? " | hits LANDING" : " | hits not landing" }
-                      if confirm && m1s >= 2 && !landing && now - stringStart > 0.9 && now - lastM1 > 0.25
-                          && Cfg.BLOCK_ON && now >= blockOk {
+                      let notLanding = confirm && m1s >= 2 && !landing && now - stringStart > 0.9 && now - lastM1 > 0.25
+                      let longBlind = !confirm && m1s >= 4 && now - lastM1 > 0.25        // can't tell (bar full): don't swing forever
+                      if Cfg.POKE_MOVE_ON && (notLanding || longBlind) && now >= dashReady && now >= busyUntil
+                          && (longBlind || Double.random(in: 0..<1) < Cfg.POKE_DASH_P), let t = t {
+                          m1s = 0
+                          walkTo(false)
+                          let side: Double = Double.random(in: 0..<1) < 0.5 ? 1 : -1
+                          inp.sideDash(side)
+                          dashReady = now + Cfg.DASH_CD
+                          sideStepAt = now
+                          state = "POKE OUT"
+                          why = (longBlind ? "4 M1s, can't tell if they land" : "my M1s aren't landing") + " - side dash out (like egg)"
+                          _ = t
+                          return
+                      }
+                      if notLanding && Cfg.BLOCK_ON && now >= blockOk {
                           m1s = 0
                           startBlock("my M1s aren't landing (blocked?) - guard up, reset", now)
                           blockOk = blockUntil + 0.6
@@ -1943,11 +1960,12 @@ jobs:
                           && frU >= -0.3 && frU <= 1.8 && now >= dashReady && now - sideStepAt >= Cfg.SIDE_STEP_EVERY
                           && now - lastHit > 0.5 && combo == nil && now >= busyUntil {
                           walkTo(false)
-                          inp.sideDash(sxU > 0 ? 1 : -1)          // toward it
+                          let toward: Double = sxU > 0 ? 1 : -1
+                          inp.sideDash(Double.random(in: 0..<1) < Cfg.SIDE_STEP_TOWARD ? toward : -toward)
                           dashReady = now + Cfg.DASH_CD
                           sideStepAt = now
                           state = "SIDE STEP"
-                          why = "enemy off to my \(sxU > 0 ? "right" : "left") - side dash toward it"
+                          why = "enemy off to my \(sxU > 0 ? "right" : "left") - side dash"
                           return
                       }
                       walkTo(facing && !level)
