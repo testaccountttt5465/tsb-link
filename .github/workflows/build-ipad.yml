@@ -1460,6 +1460,7 @@ jobs:
               static let CLOSE_SIDE_SWING = true   // enemy right next to me but off to the side: swing WHILE turning
               static let CLOSE_SIDE_SIZE = 0.85, CLOSE_SIDE_MAX = 1.7
               static let MOVE_HIT_LOCK = 1.0       // s after I get hit: no moves (they came out mid-combo, got punished)
+              static let FAR_SWITCH_WAIT = 1.0    // s a small far player must be the only one before I leave a close fight
               static let SIDE_STEP_ON = true       // enemy off to my side at mid range: side dash TOWARD it (like egg)
               static let SIDE_STEP_EVERY = 1.8     // egg vs Flame (19 min): ~29 dashes/min, the bot did ~9
               static let SIDE_STEP_TOWARD = 0.6    // ...and only ~56% of side dashes went toward the enemy's side: mix it up
@@ -1521,6 +1522,7 @@ jobs:
               var dashReady = 0.0 { didSet { if dashReady > oldValue { tDash = last ?? 0 } } }
               // ---- "copy egg" mode: history the policy net looks at ----
               var copyOn = false
+              var farCand: (Double, Double, Double)? = nil
               var tDash = -1e9, tSdash = -1e9, tBlockOn = -1e9, tBlockOff = -1e9, tJump = -1e9
               var m1Times: [Double] = []
               var dropLog: [(Double, Double)] = []
@@ -1776,6 +1778,18 @@ jobs:
                       } else {
                           switchCand = nil
                       }
+                  }
+                  // fighting someone up close and now only a much SMALLER (far) player shows: that's not them -
+                  // they're inside my box for a moment. Only switch if it stays the only one for a while.
+                  if let c = t, let tg = target, lastSeenClose, now - targetSeen < 1.5, c.h < 0.45 * tg.2 {
+                      if let fc = farCand, hypot2(c.cx - fc.0, c.cy - fc.1) <= max(0.12 * W, 2.0 * c.h) {
+                          farCand = (c.cx, c.cy, fc.2)
+                      } else {
+                          farCand = (c.cx, c.cy, now)
+                      }
+                      if now - farCand!.2 < Cfg.FAR_SWITCH_WAIT { t = nil }
+                  } else {
+                      farCand = nil
                   }
                   let unit = me?.h ?? ((myH ?? 0.15) * H)
                   let mx = me?.cx ?? spot[0] * W
