@@ -583,6 +583,7 @@ jobs:
               @Published var targetLabel = ""
               @Published var tuneLine = ""
               @Published var roundsLine = ""
+              @Published var peerStatus = "PC link: off"
               @Published var tuneBest = ""
               @Published var tuneLog: [String] = []
               private var detector: Detector?
@@ -650,6 +651,7 @@ jobs:
               }
               private let ngFinder = NewGameFinder()
               let friends = FriendSpotter()
+              let peer = PeerLink()
               private var botOn = false
               private var lastLine = 0.0
               private let box = BlackBox()
@@ -684,6 +686,8 @@ jobs:
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
                   let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto, nt = settings.ngTap, nf = settings.ngFreeze, ce = settings.copyEgg
                   self.friends.setNames(settings.friendNames)
+                  peer.onStatus = { [weak self] x in self?.peerStatus = x }
+                  if settings.linkOn && !settings.pcIP.isEmpty { peer.start(settings.pcIP.trimmingCharacters(in: .whitespaces)) } else { peer.stop() }
                   q.async {
                       self.ngSeq = ns
                       self.ngAuto = na
@@ -775,6 +779,7 @@ jobs:
                           UserDefaults.standard.set(self.rounds, forKey: "rounds")
                           let t = self.roundsText(); DispatchQueue.main.async { self.roundsLine = t }
                           info["round"] = lost ? "L" : "W"
+                          self.peer.send(["who": "ipad", "round": lost ? "L" : "W", "acts": [String]()])
                       }
                       self.ngWasUp = ngUp
                       // option: NEW GAME seen -> hands off completely for 10 s from the latest sighting (no auto press either)
@@ -841,8 +846,15 @@ jobs:
                           let tl = self.tuner.progress, tb = self.tuner.bestLine, lg = Array(self.tuner.history.suffix(6))
                           DispatchQueue.main.async { self.tuneLine = tl; self.tuneBest = tb; self.tuneLog = lg }
                       }
+                      // bot-vs-bot link: tell the PC bot what I did, take what it did (training labels only)
+                      var hpOut: Any = NSNull(); if let h = ui.hp { hpOut = h }
+                      self.peer.send(["who": "ipad", "t": nowT, "on": true, "state": bState, "acts": inp.acts,
+                                      "blk": fb.blocking ? 1 : 0, "hp": hpOut])
+                      let (oppActs, oppNow) = self.peer.take()
                       if self.trainOn {
                           var ti: [String: Any] = ["state": bState, "acts": inp.acts, "blk": fb.blocking ? 1 : 0, "mode": self.mode]
+                          ti["opp_acts"] = oppActs
+                          if let o = oppNow { ti["opp"] = o }
                           if let h = ui.hp { ti["hp"] = h }
                           if let u = ui.ult { ti["ult"] = u }
                           self.trec.add(img, me: fb.seenMe, target: fb.seenTarget, info: ti, now: nowT)
@@ -1005,6 +1017,11 @@ jobs:
                           Spacer()
                       }
                       HStack {
+                          Toggle("Link PC bot", isOn: Binding(get: { settings.linkOn }, set: { settings.linkOn = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          TextField("PC IP", text: Binding(get: { settings.pcIP }, set: { settings.pcIP = $0; brain.setBot(bot, settings: settings) }))
+                              .font(.caption.monospaced()).keyboardType(.numbersAndPunctuation).autocorrectionDisabled().frame(width: 110)
+                          Text(brain.peerStatus).font(.caption2).foregroundColor(.secondary)
                           Toggle("Copy egg", isOn: Binding(get: { settings.copyEgg }, set: { settings.copyEgg = $0; brain.setBot(bot, settings: settings) }))
                               .fixedSize().font(.caption)
                           Toggle("Freeze 10s", isOn: Binding(get: { settings.ngFreeze }, set: { settings.ngFreeze = $0; brain.setBot(bot, settings: settings) }))
@@ -2825,6 +2842,8 @@ jobs:
               @Published var ngTap: Bool { didSet { save() } }            // tap the button on the TV screen instead of buttons
               @Published var ngFreeze: Bool { didSet { save() } }         // NEW GAME seen: do nothing at all for 10 s
               @Published var copyEgg: Bool { didSet { save() } }          // fight with egg's learned habits (Garou)
+              @Published var linkOn: Bool { didSet { save() } }           // bot-vs-bot link to the PC bot
+              @Published var pcIP: String { didSet { save() } }
               static let ngDefault = "SEL D A D U D A"
               // friends the bot won't attack (their name tag text)
               @Published var friend1On: Bool { didSet { save() } }
@@ -2847,6 +2866,8 @@ jobs:
                   ngTap = d.bool(forKey: "ngTap")
                   ngFreeze = d.bool(forKey: "ngFreeze")
                   copyEgg = d.bool(forKey: "copyEgg")
+                  linkOn = d.bool(forKey: "linkOn")
+                  pcIP = d.string(forKey: "pcIP") ?? ""
                   friend1On = d.bool(forKey: "friend1On"); friend1 = d.string(forKey: "friend1") ?? "Flame"
                   friend2On = d.bool(forKey: "friend2On"); friend2 = d.string(forKey: "friend2") ?? "Llun"
               }
@@ -2863,6 +2884,8 @@ jobs:
                   UserDefaults.standard.set(ngTap, forKey: "ngTap")
                   UserDefaults.standard.set(ngFreeze, forKey: "ngFreeze")
                   UserDefaults.standard.set(copyEgg, forKey: "copyEgg")
+                  UserDefaults.standard.set(linkOn, forKey: "linkOn")
+                  UserDefaults.standard.set(pcIP, forKey: "pcIP")
                   UserDefaults.standard.set(friend1On, forKey: "friend1On"); UserDefaults.standard.set(friend1, forKey: "friend1")
                   UserDefaults.standard.set(friend2On, forKey: "friend2On"); UserDefaults.standard.set(friend2, forKey: "friend2")
               }
@@ -2995,6 +3018,112 @@ jobs:
                       send(line)
                       lastSent = line; lastSentAt = now
                   }
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'ipad/Sources'
+          cat > 'ipad/Sources/PeerLink.swift' <<'__TSBLINK_EOF__'
+          import Foundation
+          import Network
+
+          /// Bot-vs-bot link (training only): connects to the PC bot (tsb_bot.py, port 7790). Each side sends one
+          /// short JSON line per frame - what it pressed, its state, blocking, hp. What the PC bot did is saved
+          /// next to my training pictures as exact labels. Never used to fight.
+          final class PeerLink: ObservableObject {
+              @Published var status = "PC link: off"
+              var onStatus: ((String) -> Void)?
+              private func setStatus(_ x: String) { DispatchQueue.main.async { if self.status != x { self.status = x; self.onStatus?(x) } } }
+              private var conn: NWConnection?
+              private var host = ""
+              private let q = DispatchQueue(label: "peer")
+              private let lock = NSLock()
+              private var oppActs: [String] = []
+              private var opp: [String: Any] = [:]
+              private var oppAt = 0.0
+              private var want = false
+              private var buf = Data()
+
+              func start(_ h: String) {
+                  q.async {
+                      self.want = true
+                      if self.conn != nil && self.host == h { return }
+                      self.conn?.cancel(); self.conn = nil
+                      self.host = h
+                      self.open()
+                  }
+              }
+
+              func stop() {
+                  q.async {
+                      self.want = false
+                      self.conn?.cancel(); self.conn = nil
+                      self.setStatus("PC link: off")
+                  }
+              }
+
+              private func open() {
+                  guard want, !host.isEmpty else { return }
+                  let c = NWConnection(host: NWEndpoint.Host(host), port: 7790, using: .tcp)
+                  conn = c
+                  c.stateUpdateHandler = { [weak self] st in
+                      guard let self = self else { return }
+                      switch st {
+                      case .ready:
+                          self.setStatus("PC link: connected")
+                          self.read(c)
+                      case .failed, .cancelled:
+                          self.q.async {
+                              if self.conn === c { self.conn = nil }
+                              if self.want {
+                                  self.setStatus("PC link: retrying (PC bot running? same Wi-Fi?)")
+                                  self.q.asyncAfter(deadline: .now() + 3) { if self.conn == nil { self.open() } }
+                              }
+                          }
+                      case .waiting:
+                          self.setStatus("PC link: waiting for PC")
+                          self.q.asyncAfter(deadline: .now() + 3) { if self.conn === c, case .waiting = c.state { c.cancel() } }
+                      default: break
+                      }
+                  }
+                  c.start(queue: q)
+              }
+
+              private func read(_ c: NWConnection) {
+                  c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] d, _, done, err in
+                      guard let self = self else { return }
+                      if let d = d { self.buf.append(d) }
+                      while let nl = self.buf.firstIndex(of: 10) {
+                          let line = self.buf[self.buf.startIndex..<nl]
+                          self.buf.removeSubrange(self.buf.startIndex...nl)
+                          if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] {
+                              self.lock.lock()
+                              if m["state"] != nil { self.opp = m; self.oppAt = Date().timeIntervalSince1970 }
+                              self.oppActs += (m["acts"] as? [String]) ?? []
+                              self.lock.unlock()
+                              if let st = m["state"] as? String {
+                                  self.setStatus("PC link: PC bot " + st)
+                              }
+                          }
+                      }
+                      if err != nil || done { c.cancel(); return }
+                      self.read(c)
+                  }
+              }
+
+              func send(_ msg: [String: Any]) {
+                  q.async {
+                      guard let c = self.conn, c.state == .ready,
+                            var d = try? JSONSerialization.data(withJSONObject: msg) else { return }
+                      d.append(10)
+                      c.send(content: d, completion: .contentProcessed { _ in })
+                  }
+              }
+
+              /// -> (PC bot's presses since last call, its latest frame if fresh)
+              func take() -> ([String], [String: Any]?) {
+                  lock.lock(); defer { lock.unlock() }
+                  let a = oppActs; oppActs = []
+                  return (a, Date().timeIntervalSince1970 - oppAt < 0.5 ? opp : nil)
               }
           }
           __TSBLINK_EOF__
