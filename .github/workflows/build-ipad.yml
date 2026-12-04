@@ -142,6 +142,10 @@ jobs:
           final class Stats {
               var secs = 0.0, taken = 0.0, dealt = 0.0
               var deaths = 0, knockdowns = 0, m1s = 0, moves = 0, blocks = 0
+              var lastDeath = -1e9
+              var hpLowLog: [(Double, Double)] = []
+              /// lowest hp I had in the last few seconds (1 = unknown/full)
+              func minHp(_ now: Double, within: Double) -> Double { hpLowLog.filter { now - $0.0 < within }.map { $0.1 }.min() ?? 1 }
               private var hpBuf: [Double] = [], ultBuf: [Double] = []
               private var hpPrev: Double? = nil, ultHigh: Double? = nil
               private var dead = false, lowSince: Double? = nil, lastCounter = -1e9
@@ -164,7 +168,8 @@ jobs:
                   last = now
                   if let h = med(&hpBuf, hp) {
                       if let p = hpPrev { let d = p - h; if d > 0.004 && d < 0.5 { taken += d } }
-                      if h <= 0.02 && !dead { dead = true; deaths += 1 }
+                      if h <= 0.02 && !dead { dead = true; deaths += 1; lastDeath = now }
+                      hpLowLog = hpLowLog.filter { now - $0.0 < 8 } + [(now, h)]
                       if h > 0.5 { dead = false }
                       hpPrev = h
                   }
@@ -577,6 +582,7 @@ jobs:
               @Published var scoreLine = ""
               @Published var targetLabel = ""
               @Published var tuneLine = ""
+              @Published var roundsLine = ""
               @Published var tuneBest = ""
               @Published var tuneLog: [String] = []
               private var detector: Detector?
@@ -604,6 +610,23 @@ jobs:
               private var ngTap = false
               private var ngFreeze = false
               private var copyEgg = false
+              private var ngWasUp = false
+              // round scoreboard (1v1 duels): W/L per setup, saved on the iPad
+              private var rounds: [String: [Int]] = (UserDefaults.standard.dictionary(forKey: "rounds") as? [String: [Int]]) ?? [:]
+              func roundsText() -> String {
+                  if rounds.isEmpty { return "rounds: none yet (counts when NEW GAME shows up)" }
+                  return "rounds: " + rounds.keys.sorted().map { k in
+                      let r = rounds[k]!; let n = max(1, r[0] + r[1])
+                      return "\(k) \(r[0])W-\(r[1])L (\(100 * r[0] / n)%)"
+                  }.joined(separator: "   ")
+              }
+              func resetRounds() {
+                  q.async {
+                      self.rounds = [:]
+                      UserDefaults.standard.set(self.rounds, forKey: "rounds")
+                      let t = self.roundsText(); DispatchQueue.main.async { self.roundsLine = t }
+                  }
+              }
               private var frozeReleased = false
               private var seqUntil = 0.0
               static let padKeys: [String: Int] = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10,
@@ -741,6 +764,19 @@ jobs:
                       // NEW GAME on screen (read even once in the last ~1 s): no B for 10 s from the latest sighting
                       let ngLast = self.ngFinder.lastSeen
                       if nowNG - ngLast < 1.2 { inp.noBUntil = max(inp.noBUntil, ngLast + 10) }
+                      // round over (NEW GAME just appeared): won or lost? (my health bar near 0 in the last 6 s = lost)
+                      let ngUp = nowNG - ngLast < 1.5
+                      if ngUp && !self.ngWasUp {
+                          let lost = self.stats.minHp(nowNG, within: 6) <= 0.05 || nowNG - self.stats.lastDeath < 8
+                          let key = (self.mode == "saitama" ? "saitama" : (self.copyEgg ? "copy-egg" : "normal"))
+                          var r = self.rounds[key] ?? [0, 0]
+                          r[lost ? 1 : 0] += 1
+                          self.rounds[key] = r
+                          UserDefaults.standard.set(self.rounds, forKey: "rounds")
+                          let t = self.roundsText(); DispatchQueue.main.async { self.roundsLine = t }
+                          info["round"] = lost ? "L" : "W"
+                      }
+                      self.ngWasUp = ngUp
                       // option: NEW GAME seen -> hands off completely for 10 s from the latest sighting (no auto press either)
                       if self.ngFreeze && nowNG - ngLast < 10 {
                           if !self.frozeReleased { inp.release(); self.frozeReleased = true }
@@ -1020,6 +1056,10 @@ jobs:
                           Spacer()
                       }
                       if settings.tuneOn {
+                          HStack {
+                              Text(brain.roundsLine.isEmpty ? brain.roundsText() : brain.roundsLine).font(.caption2).monospacedDigit().foregroundColor(.green)
+                              Button("reset") { brain.resetRounds() }.font(.caption2)
+                          }
                           Text(brain.tuneLine + "   |   " + brain.tuneBest).font(.caption2).monospacedDigit().foregroundColor(.orange)
                               .frame(maxWidth: .infinity, alignment: .leading)
                           if let lastLog = brain.tuneLog.last {
