@@ -1462,9 +1462,9 @@ jobs:
               static let MOVE_HIT_LOCK = 1.0       // s after I get hit: no moves (they came out mid-combo, got punished)
               static let FAR_SWITCH_WAIT = 1.0    // s a small far player must be the only one before I leave a close fight
               static let SIDE_STEP_ON = true       // enemy off to my side at mid range: side dash TOWARD it (like egg)
-              static let SIDE_STEP_EVERY = 1.8     // egg vs Flame (19 min): ~29 dashes/min, the bot did ~9
-              static let SIDE_STEP_TOWARD = 0.6    // ...and only ~56% of side dashes went toward the enemy's side: mix it up
-              static let POKE_MOVE_ON = true       // egg pokes 1-3 M1s then side dashes (M1 -> side dash 154x, M1 -> block 57x);
+              static let SIDE_STEP_EVERY = 2.5     // egg vs Flame (19 min): ~29 dashes/min, the bot did ~9
+              static let SIDE_STEP_TOWARD = 1.0    // ...and only ~56% of side dashes went toward the enemy's side: mix it up
+              static let POKE_MOVE_ON = false       // egg pokes 1-3 M1s then side dashes (M1 -> side dash 154x, M1 -> block 57x);
               static let POKE_DASH_P = 0.7         // the bot swung ~78 M1/min into trades. Not landing -> dash out (70%) or guard
               static let ULT_ON = true            // Garou: use Rampage (DPAD UP) when the bar is full
               static let READ_ACT_ON = false      // act on the enemy reader (watch-only until it's proven on enemies)
@@ -1499,7 +1499,7 @@ jobs:
               var targetRaw: (Double, Double, Double)? = nil   // where I last SAW it (no turn guess)
               var p = Params()
               var ultOn = Cfg.ULT_ON
-              var comboCatch: String? = Cfg.COMBO_CATCH
+              var comboCatch: String? = nil      // 4th M1 -> side dash -> catch: off (often missed = random-looking dashes)
               private var ultHist: [(Double, Double)] = []
               var lastRise = -1e9, ultKnown = false
               private var stringStart = -1e9
