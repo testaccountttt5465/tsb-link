@@ -611,6 +611,44 @@ jobs:
               private var ngTap = false
               private var ngFreeze = false
               private var copyEgg = false
+              // ---- mimic: the TV copies the PC player (tsb_mimic.py) ----
+              private var mimicOn = false, followOn = false, followName = "Llun"
+              private var mimicHeld: Set<Int> = []
+              private var lastMimicAt = 0.0, mimicActive = false
+              private var followOverride = false, followSeen = 0.0
+              static let padCode: [String: Int] = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10, "L3": 14, "R3": 15, "DUP": 17]
+
+              func mimicMsg(_ m: [String: Any]) {
+                  q.async {
+                      guard self.mimicOn, let inp = self.input else { return }
+                      self.lastMimicAt = Date().timeIntervalSince1970
+                      self.mimicActive = true
+                      func d(_ k: String) -> Double { (m[k] as? Double) ?? Double((m[k] as? Int) ?? 0) }
+                      var want: Set<Int> = []
+                      for b in (m["btn"] as? [String]) ?? [] {
+                          var name: String? = nil
+                          switch b {
+                          case "M1": name = "B"
+                          case "block": name = "X"
+                          case "dash": name = "Y"
+                          case "jump": name = "A"
+                          case "ult": name = "DUP"
+                          case "1", "2", "3", "4": name = inp.moveButtons[Int(b)! - 1]
+                          default: break
+                          }
+                          if let n = name, let c = Brain.padCode[n] { want.insert(c) }
+                      }
+                      for c in want.subtracting(self.mimicHeld) { inp.send("B \(c) 1") }
+                      for c in self.mimicHeld.subtracting(want) { inp.send("B \(c) 0") }
+                      self.mimicHeld = want
+                      if !self.followOverride {
+                          inp.send(String(format: "S %.3f %.3f %.3f %.3f", d("lx"), d("ly"), d("rx"), d("ry")))
+                      }
+                      if let text = m["chat"] as? String, !text.isEmpty {
+                          inp.send("C " + text.replacingOccurrences(of: "\n", with: " "))
+                      }
+                  }
+              }
               private var ngWasUp = false
               // round scoreboard (1v1 duels): W/L per setup, saved on the iPad
               private var rounds: [String: [Int]] = (UserDefaults.standard.dictionary(forKey: "rounds") as? [String: [Int]]) ?? [:]
@@ -684,8 +722,10 @@ jobs:
               func setBot(_ on: Bool, settings: BotSettings) {
                   let tf = settings.turnFull, mb = settings.moveButtons
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
+                  let mOn = settings.mimicOn, fOn = settings.followOn, fName = settings.followName
+                  peer.onMimic = { [weak self] m in self?.mimicMsg(m) }
                   let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto, nt = settings.ngTap, nf = settings.ngFreeze, ce = settings.copyEgg
-                  self.friends.setNames(settings.friendNames)
+                  self.friends.setNames(settings.friendNames + (settings.mimicOn && settings.followOn ? [settings.followName] : []))
                   peer.onStatus = { [weak self] x in self?.peerStatus = x }
                   if settings.linkOn && !settings.pcIP.isEmpty { peer.start(settings.pcIP.trimmingCharacters(in: .whitespaces)) } else { peer.stop() }
                   q.async {
@@ -694,6 +734,8 @@ jobs:
                       self.ngTap = nt
                       self.ngFreeze = nf
                       self.copyEgg = ce
+                      if self.mimicOn && !mOn, let inp = self.input { inp.send("R"); self.mimicHeld = [] }
+                      self.mimicOn = mOn; self.followOn = fOn; self.followName = fName
                       self.baseParams.turnFull = tf
                       if tOn && !self.tuneOn { self.tuner.start(from: self.baseParams) }
                       self.tuneOn = tOn
@@ -757,6 +799,47 @@ jobs:
                       let uiLine2 = uiLine + (ngSeen ? "   NEW GAME: SEEN" : "   NEW GAME: no")
                       DispatchQueue.main.async { self.uiLine = uiLine2 }
                       defer { self.box.add(arrived, jpg, info) }
+                      // ---- mimic mode: the PC player drives (the fight bot stays out of it) ----
+                      if self.mimicOn, let inp = self.input, let fg = self.fight {
+                          let now = Date().timeIntervalSince1970
+                          if self.mimicActive && now - self.lastMimicAt > 0.6 {      // PC link went quiet: let go of everything
+                              inp.send("R"); self.mimicHeld = []; self.mimicActive = false
+                          }
+                          var line = self.mimicActive ? "MIMIC: copying the PC" : "MIMIC: waiting for tsb_mimic.py on the PC"
+                          if self.followOn {
+                              let W = Double(img.width), H = Double(img.height)
+                              let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
+                              let (me, others) = fg.split(boxes, W, H)
+                              let unit = me?.h ?? ((fg.myH ?? 0.15) * H)
+                              let mx = me?.cx ?? fg.spot[0] * W
+                              self.friends.check(img, boxes, me: me, now: now)
+                              let want = FriendSpotter.clean(self.followName)
+                              var lead = others.first { self.friends.friend($0, img: img, now: now) == want }
+                              if lead == nil && others.count == 1 { lead = others.first }    // only one other player: that's them
+                              if let l = lead {
+                                  self.followSeen = now
+                                  let far = l.h < 0.5 * unit, off = abs(l.cx - mx) > 0.3 * W
+                                  if far || off {
+                                      self.followOverride = true
+                                      let rx = max(-1, min(1, (l.cx - mx) / (0.25 * W)))
+                                      let ly: Double = (far && abs(l.cx - mx) < 0.2 * W) ? -1 : 0
+                                      inp.send(String(format: "S 0.000 %.3f %.3f 0.000", ly, rx))
+                                      line = "FOLLOW: " + (far ? "walking back to you" : "turning to you")
+                                  } else {
+                                      self.followOverride = false
+                                  }
+                              } else if now - self.followSeen > 1.5 {
+                                  self.followOverride = true
+                                  inp.send("S 0.000 0.000 0.450 0.000")
+                                  line = "FOLLOW: looking for you"
+                              }
+                          } else {
+                              self.followOverride = false
+                          }
+                          info["state"] = self.followOverride ? "FOLLOW" : "MIMIC"
+                          DispatchQueue.main.async { self.botLine = line }
+                          return
+                      }
                       if !self.botOn { self.stats.pause(); self.tuner.pause() }
                       guard self.botOn, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
                       let nowNG = Date().timeIntervalSince1970
@@ -1022,6 +1105,12 @@ jobs:
                           TextField("PC IP", text: Binding(get: { settings.pcIP }, set: { settings.pcIP = $0; brain.setBot(bot, settings: settings) }))
                               .font(.caption.monospaced()).keyboardType(.numbersAndPunctuation).autocorrectionDisabled().frame(width: 110)
                           Text(brain.peerStatus).font(.caption2).foregroundColor(.secondary)
+                          Toggle("Mimic PC", isOn: Binding(get: { settings.mimicOn }, set: { settings.mimicOn = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          Toggle("Follow", isOn: Binding(get: { settings.followOn }, set: { settings.followOn = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
+                          TextField("you", text: Binding(get: { settings.followName }, set: { settings.followName = $0; brain.setBot(bot, settings: settings) }))
+                              .font(.caption).autocorrectionDisabled().textInputAutocapitalization(.never).frame(width: 70)
                           Toggle("Copy egg", isOn: Binding(get: { settings.copyEgg }, set: { settings.copyEgg = $0; brain.setBot(bot, settings: settings) }))
                               .fixedSize().font(.caption)
                           Toggle("Freeze 10s", isOn: Binding(get: { settings.ngFreeze }, set: { settings.ngFreeze = $0; brain.setBot(bot, settings: settings) }))
@@ -2866,6 +2955,9 @@ jobs:
               @Published var ngFreeze: Bool { didSet { save() } }         // NEW GAME seen: do nothing at all for 10 s
               @Published var copyEgg: Bool { didSet { save() } }          // fight with egg's learned habits (Garou)
               @Published var linkOn: Bool { didSet { save() } }           // bot-vs-bot link to the PC bot
+              @Published var mimicOn: Bool { didSet { save() } }          // TV copies the PC player (tsb_mimic.py)
+              @Published var followOn: Bool { didSet { save() } }         // ...and walks back to them when it drifts
+              @Published var followName: String { didSet { save() } }
               @Published var pcIP: String { didSet { save() } }
               static let ngDefault = "SEL D A D U D A"
               // friends the bot won't attack (their name tag text)
@@ -2890,6 +2982,8 @@ jobs:
                   ngFreeze = d.bool(forKey: "ngFreeze")
                   copyEgg = d.bool(forKey: "copyEgg")
                   linkOn = d.bool(forKey: "linkOn")
+                  mimicOn = d.bool(forKey: "mimicOn"); followOn = d.bool(forKey: "followOn")
+                  followName = d.string(forKey: "followName") ?? "Llun"
                   pcIP = d.string(forKey: "pcIP") ?? ""
                   friend1On = d.bool(forKey: "friend1On"); friend1 = d.string(forKey: "friend1") ?? "Flame"
                   friend2On = d.bool(forKey: "friend2On"); friend2 = d.string(forKey: "friend2") ?? "Llun"
@@ -2908,6 +3002,8 @@ jobs:
                   UserDefaults.standard.set(ngFreeze, forKey: "ngFreeze")
                   UserDefaults.standard.set(copyEgg, forKey: "copyEgg")
                   UserDefaults.standard.set(linkOn, forKey: "linkOn")
+                  UserDefaults.standard.set(mimicOn, forKey: "mimicOn"); UserDefaults.standard.set(followOn, forKey: "followOn")
+                  UserDefaults.standard.set(followName, forKey: "followName")
                   UserDefaults.standard.set(pcIP, forKey: "pcIP")
                   UserDefaults.standard.set(friend1On, forKey: "friend1On"); UserDefaults.standard.set(friend1, forKey: "friend1")
                   UserDefaults.standard.set(friend2On, forKey: "friend2On"); UserDefaults.standard.set(friend2, forKey: "friend2")
@@ -3055,6 +3151,7 @@ jobs:
           final class PeerLink: ObservableObject {
               @Published var status = "PC link: off"
               var onStatus: ((String) -> Void)?
+              var onMimic: (([String: Any]) -> Void)?       // live controls from tsb_mimic.py
               private func setStatus(_ x: String) { DispatchQueue.main.async { if self.status != x { self.status = x; self.onStatus?(x) } } }
               private var conn: NWConnection?
               private var host = ""
@@ -3118,7 +3215,10 @@ jobs:
                       while let nl = self.buf.firstIndex(of: 10) {
                           let line = self.buf[self.buf.startIndex..<nl]
                           self.buf.removeSubrange(self.buf.startIndex...nl)
-                          if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] {
+                          if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any], m["mimic"] != nil {
+                              self.onMimic?(m)
+                              self.setStatus("PC link: mimic (PC controls)")
+                          } else if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] {
                               self.lock.lock()
                               if m["state"] != nil { self.opp = m; self.oppAt = Date().timeIntervalSince1970 }
                               self.oppActs += (m["acts"] as? [String]) ?? []

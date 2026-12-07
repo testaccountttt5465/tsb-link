@@ -492,6 +492,8 @@ jobs:
                                   if (line.startsWith("P ")) {
                                       long v = Long.parseLong(line.substring(2).trim());
                                       synchronized (wlock) { out.writeByte('P'); out.writeLong(v); out.flush(); }
+                                  } else if (line.startsWith("C ")) {
+                                      Chat.say(CaptureService.this, line.substring(2));
                                   } else if (line.startsWith("S ") || line.startsWith("B ") || line.startsWith("K ") || line.equals("R")) {
                                       Pad.get(this).command(line);
                                   } else {
@@ -553,6 +555,43 @@ jobs:
                   if (thread != null) thread.quitSafely();
                   synchronized (lock) { lock.notifyAll(); }
                   super.onDestroy();
+              }
+          }
+          __TSBLINK_EOF__
+          mkdir -p 'tv/app/src/main/java/com/tsblink'
+          cat > 'tv/app/src/main/java/com/tsblink/Chat.java' <<'__TSBLINK_EOF__'
+          package com.tsblink;
+
+          import android.content.Context;
+
+          /** Types a chat message in Roblox on the TV: "/" opens the chat box, the text is typed, Enter sends.
+           *  Uses its own adb connection (the controller's one is busy). One message at a time. */
+          final class Chat {
+              private static final Object LOCK = new Object();
+
+              static void say(Context ctx, String text) {
+                  new Thread(() -> {
+                      synchronized (LOCK) {
+                          try (Adb a = new Adb("127.0.0.1", 5555, Adb.key(ctx.getFilesDir()), 20000)) {
+                              StringBuilder t = new StringBuilder();
+                              for (char c : text.toCharArray()) {
+                                  if (c == ' ') t.append("%s");
+                                  else if (Character.isLetterOrDigit(c)) t.append(c);
+                                  else if (".,!?-_:;()@#+=/".indexOf(c) >= 0) t.append('\\').append(c);
+                                  // anything else (quotes, emoji...) is skipped - adb "input text" can't type it
+                              }
+                              if (t.length() == 0) return;
+                              a.shell("input keyevent 76");               // "/" -> open the chat box
+                              Thread.sleep(450);
+                              a.shell("input text " + t);
+                              Thread.sleep(150);
+                              a.shell("input keyevent 66");               // Enter -> send
+                              Hub.status = "chat sent: " + text;
+                          } catch (Exception e) {
+                              Hub.status = "chat failed: " + e.getMessage();
+                          }
+                      }
+                  }, "chat").start();
               }
           }
           __TSBLINK_EOF__
