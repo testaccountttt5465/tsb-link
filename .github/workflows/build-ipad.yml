@@ -616,6 +616,69 @@ jobs:
               private var mimicHeld: Set<Int> = []
               private var lastMimicAt = 0.0, mimicActive = false
               private var followOverride = false, followSeen = 0.0
+              // ---- AI brain on the PC (tsb_ai.py): it sees the TV picture, the iPad does what it says ----
+              private var aiOn = false, aiMode = "idle", aiFollow = "", aiMoveUntil = 0.0
+              private var aiStick = (0.0, 0.0, 0.0), aiSentAt = 0.0, aiStill = false, aiLast = "", aiNote = ""
+              private var friendBase: [String] = []
+              private var aiHeardAt = 0.0, aiWasLive = false
+
+              func aiMsg(_ m: [String: Any]) {
+                  q.async {
+                      guard self.aiOn, let inp = self.input, let o = m["ai"] as? [String: Any] else { return }
+                      let now = Date().timeIntervalSince1970
+                      self.aiHeardAt = now
+                      func num(_ v: Any?) -> Double { (v as? Double) ?? Double((v as? Int) ?? 0) }
+                      if let n = o["note"] as? String { self.aiNote = n }
+                      if let md = o["mode"] as? String, ["fight", "follow", "idle", "explore"].contains(md), md != self.aiMode {
+                          if self.aiMode == "fight" { inp.release(); self.fight?.reset(); self.saitama?.fight.reset() }
+                          if md != "fight" { inp.release() }
+                          self.aiMode = md
+                          self.aiStill = false
+                      }
+                      if let f = o["follow"] as? String, !f.isEmpty, f != self.aiFollow {
+                          self.aiFollow = f
+                          self.friends.setNames(self.friendBase + [f])
+                      }
+                      if let mv = o["move"] as? [String: Any], self.aiMode == "explore" {
+                          let secs = max(0, min(3, num(mv["secs"])))
+                          self.aiStick = (max(-1, min(1, num(mv["right"]))), max(-1, min(1, num(mv["forward"]))), max(-1, min(1, num(mv["turn"]))))
+                          self.aiMoveUntil = now + secs
+                          self.aiStill = false
+                      }
+                      if (o["jump"] as? Bool) == true { inp.send("K 1") }
+                      if let b = o["press"] as? String, let c = Brain.padCode[b.uppercased()] { inp.send("K \(c)") }
+                      if let t = o["say"] as? String {
+                          let text = t.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+                          if !text.isEmpty { inp.send("C " + String(text.prefix(120))) }
+                      }
+                  }
+              }
+
+              /// AI follow: turn/walk toward the named player (or the only other player), look around if nobody's seen.
+              private func aiFollowStep(_ img: CGImage, _ boxes: [Box], _ fg: FightBrain, _ inp: PadInput, _ now: Double) -> String {
+                  let W = Double(img.width), H = Double(img.height)
+                  let (me, others) = fg.split(boxes, W, H)
+                  let unit = me?.h ?? ((fg.myH ?? 0.15) * H)
+                  let mx = me?.cx ?? fg.spot[0] * W
+                  self.friends.check(img, boxes, me: me, now: now)
+                  let want = FriendSpotter.clean(self.aiFollow)
+                  var lead = others.first { self.friends.friend($0, img: img, now: now) == want }
+                  if lead == nil && others.count == 1 { lead = others.first }
+                  if let l = lead {
+                      self.followSeen = now
+                      let far = l.h < 0.6 * unit
+                      let rx = abs(l.cx - mx) > 0.08 * W ? max(-1, min(1, (l.cx - mx) / (0.25 * W))) : 0
+                      let ly: Double = far && abs(l.cx - mx) < 0.2 * W ? -1 : 0
+                      inp.send(String(format: "S 0.000 %.3f %.3f 0.000", ly, rx))
+                      return far ? "walking to \(self.aiFollow)" : "next to \(self.aiFollow)"
+                  }
+                  if now - self.followSeen > 1.5 {
+                      inp.send("S 0.000 0.000 0.450 0.000")
+                      return "looking for \(self.aiFollow)"
+                  }
+                  inp.send("S 0.000 0.000 0.000 0.000")
+                  return "lost \(self.aiFollow) for a moment"
+              }
               static let padCode: [String: Int] = ["A": 1, "B": 2, "X": 4, "Y": 5, "L1": 7, "R1": 8, "L2": 9, "R2": 10, "L3": 14, "R3": 15, "DUP": 17]
 
               func mimicMsg(_ m: [String: Any]) {
@@ -724,10 +787,12 @@ jobs:
                   let md = settings.mode, mc = settings.minCrowd, um = settings.ultMove
                   let mOn = settings.mimicOn, fOn = settings.followOn, fName = settings.followName
                   peer.onMimic = { [weak self] m in self?.mimicMsg(m) }
+                  peer.onAI = { [weak self] m in self?.aiMsg(m) }
+                  let aOn = settings.aiOn, fBase = settings.friendNames
                   let tOn = settings.tuneOn, rOn = settings.trainOn, ns = settings.ngSeq, na = settings.ngAuto, nt = settings.ngTap, nf = settings.ngFreeze, ce = settings.copyEgg
                   self.friends.setNames(settings.friendNames + (settings.mimicOn && settings.followOn ? [settings.followName] : []))
                   peer.onStatus = { [weak self] x in self?.peerStatus = x }
-                  if settings.linkOn && !settings.pcIP.isEmpty { peer.start(settings.pcIP.trimmingCharacters(in: .whitespaces)) } else { peer.stop() }
+                  if (settings.linkOn || settings.aiOn) && !settings.pcIP.isEmpty { peer.start(settings.pcIP.trimmingCharacters(in: .whitespaces)) } else { peer.stop() }
                   q.async {
                       self.ngSeq = ns
                       self.ngAuto = na
@@ -736,6 +801,9 @@ jobs:
                       self.copyEgg = ce
                       if self.mimicOn && !mOn, let inp = self.input { inp.send("R"); self.mimicHeld = [] }
                       self.mimicOn = mOn; self.followOn = fOn; self.followName = fName
+                      self.friendBase = fBase
+                      if self.aiOn && !aOn { self.input?.release(); self.fight?.reset(); self.aiMode = "idle" }
+                      self.aiOn = aOn
                       self.baseParams.turnFull = tf
                       if tOn && !self.tuneOn { self.tuner.start(from: self.baseParams) }
                       self.tuneOn = tOn
@@ -840,8 +908,50 @@ jobs:
                           DispatchQueue.main.async { self.botLine = line }
                           return
                       }
-                      if !self.botOn { self.stats.pause(); self.tuner.pause() }
-                      guard self.botOn, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
+                      // ---- AI brain on the PC: send it the picture, do what it says ----
+                      let aiNow = Date().timeIntervalSince1970
+                      let aiLive = self.aiOn && aiNow - self.aiHeardAt < 5        // PC brain quiet -> normal bot behaviour
+                      if self.aiWasLive && !aiLive { self.input?.release(); self.fight?.reset(); self.aiMode = "idle" }
+                      self.aiWasLive = aiLive
+                      if self.aiOn, let inp = self.input, let fg = self.fight {
+                          let now = aiNow
+                          if now - self.aiSentAt > 0.6 {
+                              self.aiSentAt = now
+                              var st: [String: Any] = ["who": "ipad", "ai": 1, "jpg": jpg.base64EncodedString(), "mode": self.aiMode,
+                                                       "follow": self.aiFollow, "doing": self.aiLast, "w": img.width, "h": img.height]
+                              if let h = ui.hp { st["hp"] = h }
+                              self.peer.send(st)
+                          }
+                          if aiLive && self.aiMode != "fight" {
+                              let W = Double(img.width), H = Double(img.height)
+                              let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
+                              var line = ""
+                              switch self.aiMode {
+                              case "follow":
+                                  line = self.aiFollowStep(img, boxes, fg, inp, now)
+                              case "explore":
+                                  if now < self.aiMoveUntil {
+                                      inp.send(String(format: "S %.3f %.3f %.3f 0.000", self.aiStick.0, -self.aiStick.1, self.aiStick.2))
+                                      line = "moving"
+                                  } else {
+                                      if !self.aiStill { inp.send("S 0.000 0.000 0.000 0.000"); self.aiStill = true }
+                                      line = "waiting for the AI"
+                                  }
+                              default:
+                                  if !self.aiStill { inp.release(); self.aiStill = true }
+                                  line = "standing still"
+                              }
+                              self.aiLast = line
+                              info["state"] = "AI " + self.aiMode.uppercased()
+                              info["why"] = line
+                              let shown = "AI \(self.aiMode.uppercased()): \(line)" + (self.aiNote.isEmpty ? "" : "   (\(self.aiNote))")
+                              DispatchQueue.main.async { self.botLine = shown }
+                              return
+                          }
+                      }
+                      let aiFight = aiLive && self.aiMode == "fight"
+                      if !self.botOn && !aiFight { self.stats.pause(); self.tuner.pause() }
+                      guard self.botOn || aiFight, let fg = self.fight, let sb = self.saitama, let inp = self.input else { return }
                       let nowNG = Date().timeIntervalSince1970
                       if nowNG < self.seqUntil { info["state"] = "NEW GAME"; return }     // pressing the menu buttons
                       let W = Double(img.width), H = Double(img.height)
@@ -911,6 +1021,7 @@ jobs:
                       else { fg.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
                       let bState = isSaitama ? sb.state : fb.state
                       let bWhy = isSaitama ? sb.why : fb.why
+                      if aiFight { self.aiLast = "fighting: \(bState)" }
                       let crowd = isSaitama ? sb.crowdRect : nil
                       if let t = fb.seenTarget {
                           let unit = fb.seenMe?.h ?? ((fb.myH ?? 0.15) * H)
@@ -1105,6 +1216,8 @@ jobs:
                           TextField("PC IP", text: Binding(get: { settings.pcIP }, set: { settings.pcIP = $0; brain.setBot(bot, settings: settings) }))
                               .font(.caption.monospaced()).keyboardType(.numbersAndPunctuation).autocorrectionDisabled().frame(width: 110)
                           Text(brain.peerStatus).font(.caption2).foregroundColor(.secondary)
+                          Toggle("AI brain", isOn: Binding(get: { settings.aiOn }, set: { settings.aiOn = $0; brain.setBot(bot, settings: settings) }))
+                              .fixedSize().font(.caption)
                           Toggle("Mimic PC", isOn: Binding(get: { settings.mimicOn }, set: { settings.mimicOn = $0; brain.setBot(bot, settings: settings) }))
                               .fixedSize().font(.caption)
                           Toggle("Follow", isOn: Binding(get: { settings.followOn }, set: { settings.followOn = $0; brain.setBot(bot, settings: settings) }))
@@ -3020,6 +3133,7 @@ jobs:
               @Published var followOn: Bool { didSet { save() } }         // ...and walks back to them when it drifts
               @Published var followName: String { didSet { save() } }
               @Published var pcIP: String { didSet { save() } }
+              @Published var aiOn: Bool { didSet { save() } }            // AI brain on the PC (tsb_ai.py) drives
               static let ngDefault = "SEL D A D U D A"
               // friends the bot won't attack (their name tag text)
               @Published var friend1On: Bool { didSet { save() } }
@@ -3046,6 +3160,7 @@ jobs:
                   mimicOn = d.bool(forKey: "mimicOn"); followOn = d.bool(forKey: "followOn")
                   followName = d.string(forKey: "followName") ?? "Llun"
                   pcIP = d.string(forKey: "pcIP") ?? ""
+                  aiOn = d.bool(forKey: "aiOn")
                   friend1On = d.bool(forKey: "friend1On"); friend1 = d.string(forKey: "friend1") ?? "Flame"
                   friend2On = d.bool(forKey: "friend2On"); friend2 = d.string(forKey: "friend2") ?? "Llun"
               }
@@ -3066,6 +3181,7 @@ jobs:
                   UserDefaults.standard.set(mimicOn, forKey: "mimicOn"); UserDefaults.standard.set(followOn, forKey: "followOn")
                   UserDefaults.standard.set(followName, forKey: "followName")
                   UserDefaults.standard.set(pcIP, forKey: "pcIP")
+                  UserDefaults.standard.set(aiOn, forKey: "aiOn")
                   UserDefaults.standard.set(friend1On, forKey: "friend1On"); UserDefaults.standard.set(friend1, forKey: "friend1")
                   UserDefaults.standard.set(friend2On, forKey: "friend2On"); UserDefaults.standard.set(friend2, forKey: "friend2")
               }
@@ -3213,6 +3329,7 @@ jobs:
               @Published var status = "PC link: off"
               var onStatus: ((String) -> Void)?
               var onMimic: (([String: Any]) -> Void)?       // live controls from tsb_mimic.py
+              var onAI: (([String: Any]) -> Void)?          // orders from the AI brain (tsb_ai.py)
               private func setStatus(_ x: String) { DispatchQueue.main.async { if self.status != x { self.status = x; self.onStatus?(x) } } }
               private var conn: NWConnection?
               private var host = ""
@@ -3276,7 +3393,10 @@ jobs:
                       while let nl = self.buf.firstIndex(of: 10) {
                           let line = self.buf[self.buf.startIndex..<nl]
                           self.buf.removeSubrange(self.buf.startIndex...nl)
-                          if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any], m["mimic"] != nil {
+                          if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any], m["ai"] != nil {
+                              self.onAI?(m)
+                              self.setStatus("PC link: AI brain connected")
+                          } else if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any], m["mimic"] != nil {
                               self.onMimic?(m)
                               self.setStatus("PC link: mimic (PC controls)")
                           } else if let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] {
