@@ -494,7 +494,8 @@ jobs:
                                       synchronized (wlock) { out.writeByte('P'); out.writeLong(v); out.flush(); }
                                   } else if (line.startsWith("C ")) {
                                       Chat.say(CaptureService.this, line.substring(2));
-                                  } else if (line.startsWith("S ") || line.startsWith("B ") || line.startsWith("K ") || line.equals("R")) {
+                                  } else if (line.startsWith("S ") || line.startsWith("B ") || line.startsWith("K ") || line.equals("R")
+                                          || line.startsWith("KD ") || line.startsWith("KU ") || line.startsWith("MS ")) {
                                       Pad.get(this).command(line);
                                   } else {
                                       TouchService t = Hub.touch;
@@ -829,6 +830,21 @@ jobs:
                       0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
                       0xC0};
 
+              // Virtual keyboard (boot keyboard: modifiers + 6 keys) and mouse (3 buttons, x y wheel) - used by
+              // the PC mimic (tsb_mimic.py) so ANY game's keys can be copied, not just controller buttons.
+              static final int[] KB_DESC = {
+                      0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+                      0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+                      0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0xFF, 0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, 0x81, 0x00, 0xC0};
+              static final int[] MOUSE_DESC = {
+                      0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
+                      0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+                      0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03,
+                      0x81, 0x06, 0xC0, 0xC0};
+              boolean kbOn, mouseOn;
+              final java.util.LinkedHashSet<Integer> keys = new java.util.LinkedHashSet<>();
+              int mods, mbtn;
+
               final Context ctx;
               final ScheduledExecutorService ex = Executors.newSingleThreadScheduledExecutor();
               Adb adb;
@@ -882,7 +898,33 @@ jobs:
                       case "R":
                           buttons = 0; hat = 8; lx = ly = rx = ry = 0;
                           report();
+                          if (kbOn) { keys.clear(); mods = 0; kbReport(); }
+                          if (mouseOn) { mbtn = 0; mouseReport(0, 0, 0); }
                           break;
+                      case "KD": case "KU": {                    // keyboard key down / up (HID usage number)
+                          int u = Integer.parseInt(a[1]);
+                          if (!kbOn) { register(2, "TSB Mimic Keyboard", KB_DESC); kbOn = true; }
+                          boolean down = a[0].equals("KD");
+                          if (u >= 0xE0 && u <= 0xE7) {
+                              int bit = 1 << (u - 0xE0);
+                              mods = down ? (mods | bit) : (mods & ~bit);
+                          } else if (down) keys.add(u); else keys.remove(u);
+                          kbReport();
+                          break;
+                      }
+                      case "MS": {                               // mouse: dx dy buttons wheel (relative)
+                          int dx = Integer.parseInt(a[1]), dy = Integer.parseInt(a[2]);
+                          mbtn = Integer.parseInt(a[3]);
+                          int wh = a.length > 4 ? Integer.parseInt(a[4]) : 0;
+                          if (!mouseOn) { register(3, "TSB Mimic Mouse", MOUSE_DESC); mouseOn = true; }
+                          do {                                   // one report moves at most 127
+                              int sx = Math.max(-127, Math.min(127, dx)), sy = Math.max(-127, Math.min(127, dy));
+                              int sw = Math.max(-127, Math.min(127, wh));
+                              mouseReport(sx, sy, sw);
+                              dx -= sx; dy -= sy; wh -= sw;
+                          } while (dx != 0 || dy != 0 || wh != 0);
+                          break;
+                      }
                       default:
                   }
               }
@@ -911,6 +953,27 @@ jobs:
                   return true;
               }
 
+              void register(int id, String name, int[] desc) throws Exception {
+                  StringBuilder d = new StringBuilder();
+                  for (int i = 0; i < desc.length; i++) { if (i > 0) d.append(','); d.append(desc[i]); }
+                  st.write(("{\"id\":" + id + ",\"command\":\"register\",\"name\":\"" + name + "\",\"vid\":4660,\"pid\":" + (22137 + id)
+                          + ",\"bus\":\"usb\",\"descriptor\":[" + d + "]}\n").getBytes(StandardCharsets.UTF_8));
+                  Thread.sleep(300);
+              }
+
+              void kbReport() throws Exception {
+                  StringBuilder r = new StringBuilder("{\"id\":2,\"command\":\"report\",\"report\":[" + (mods & 0xff) + ",0");
+                  int n = 0;
+                  for (int k : keys) { if (n++ >= 6) break; r.append(',').append(k & 0xff); }
+                  for (; n < 6; n++) r.append(",0");
+                  st.write((r + "]}\n").getBytes(StandardCharsets.UTF_8));
+              }
+
+              void mouseReport(int dx, int dy, int wh) throws Exception {
+                  st.write(("{\"id\":3,\"command\":\"report\",\"report\":[" + (mbtn & 7) + "," + (dx & 0xff) + "," + (dy & 0xff) + "," + (wh & 0xff)
+                          + "]}\n").getBytes(StandardCharsets.UTF_8));
+              }
+
               void report() throws Exception {
                   if (st == null) return;
                   String r = "{\"id\":1,\"command\":\"report\",\"report\":[" + (buttons & 0xff) + "," + ((buttons >> 8) & 0xff) + "," + (hat & 0x0f) + ","
@@ -922,7 +985,7 @@ jobs:
                   failedAt = System.currentTimeMillis();
                   Hub.padStatus = "failed: " + e.getMessage();
                   if (adb != null) adb.close();
-                  adb = null; st = null;
+                  adb = null; st = null; kbOn = false; mouseOn = false;
               }
           }
           __TSBLINK_EOF__
