@@ -1661,6 +1661,10 @@ jobs:
               // ragdoll cancel: knocked down with the enemy close -> side dash out (TSB: ~30 s cooldown,
               // only side/back dashes work). The TV picture shows no cooldown icons, so it's timed.
               static let RC_ON = true, RC_CD = 30.0, RC_TRY_EVERY = 0.35, RC_TRIES = 3
+              // Hunter's Grasp is an unblockable grab: use it on an enemy that's blocking me
+              static let GRAB_BLOCKER_ON = true
+              // side step only at real mid range - right next to the enemy it overshoots and ends up dashing away
+              static let SIDE_STEP_MAX_SIZE = 0.8, SIDE_STEP_AFTER_REACH = 0.8
               static let ENEMY_FLAT = 1.6, ENEMY_DOWN_MIN = 0.2, ENEMY_DOWN_MAX = 4.0
               static let DASH_ON = false
               static let DASH_CD = 2.5, DASH_MIN = 0.30, DASH_MAX = 0.60
@@ -2112,8 +2116,9 @@ jobs:
                   if isDown(me) {
                       downUntil = now
                       blockSet(false)
+                      let lying = me != nil && (myH == nil || me!.h < 0.75 * myH! * H)
                       if Cfg.RC_ON && now >= rcReadyAt && rcTries < Cfg.RC_TRIES && now - rcLastTry >= Cfg.RC_TRY_EVERY
-                          && (closeEnemy || t == nil) {
+                          && (closeEnemy || t == nil) && now - lastHit < 3.0 && lying {
                           var side: Double = Double.random(in: 0..<1) < 0.5 ? 1 : -1
                           if let t = t { side = t.cx >= mx ? -1 : 1 }        // away from the enemy
                           inp.sideDash(side)
@@ -2334,6 +2339,15 @@ jobs:
                           _ = t
                           return
                       }
+                      if Cfg.GRAB_BLOCKER_ON, let sk = stompKey, guarding || notLanding, moveReady(sk, now),
+                         now - lastHit >= Cfg.MOVE_HIT_LOCK, now >= busyUntil {
+                          pressMove(sk, 15.0, now)
+                          busyUntil = now + Cfg.MOVE_PAUSE
+                          m1s = 0
+                          state = "GRAB"
+                          why = (guarding ? "enemy is blocking" : "my M1s are getting blocked") + " - Hunter's Grasp (can't be blocked)"
+                          return
+                      }
                       if notLanding && Cfg.BLOCK_ON && now >= blockOk {
                           m1s = 0
                           startBlock("my M1s aren't landing (blocked?) - guard up, reset", now)
@@ -2399,7 +2413,8 @@ jobs:
                       let level = t.y2 - feet > 0.6 * unit
                       if level { why += " | it's beside/behind me - turning, not walking" }
                       let sxU = (t.cx - mx) / unit, frU = -(t.y2 - feet) / unit, szU = t.h / unit
-                      if Cfg.SIDE_STEP_ON && szU >= 0.45 && szU <= 1.1 && abs(sxU) >= 0.6 && abs(sxU) <= 3.0
+                      if Cfg.SIDE_STEP_ON && szU >= 0.45 && szU <= Cfg.SIDE_STEP_MAX_SIZE && abs(sxU) >= 0.6 && abs(sxU) <= 3.0
+                          && now - inReachAt > Cfg.SIDE_STEP_AFTER_REACH
                           && frU >= -0.3 && frU <= 1.8 && now >= dashReady && now - sideStepAt >= Cfg.SIDE_STEP_EVERY
                           && now - lastHit > 0.5 && combo == nil && now >= busyUntil {
                           walkTo(false)
