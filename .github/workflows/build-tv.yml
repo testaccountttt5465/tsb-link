@@ -362,9 +362,9 @@ jobs:
            *   T x y      quick tap        P n        ping (echoed back)
            */
           public class CaptureService extends Service {
-              static final int TARGET_W = 1280;
+              static final int TARGET_W = 960;      // was 1280: the Onn box CPU could only JPEG ~16 fps of that
               static final int MAX_FPS = 20;
-              static final int JPEG_Q = 55;
+              static final int JPEG_Q = 50;
 
               MediaProjection projection;
               VirtualDisplay vdisplay;

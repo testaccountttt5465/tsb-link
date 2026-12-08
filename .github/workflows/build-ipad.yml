@@ -956,7 +956,15 @@ jobs:
                       let nowNG = Date().timeIntervalSince1970
                       if nowNG < self.seqUntil { info["state"] = "NEW GAME"; return }     // pressing the menu buttons
                       let W = Double(img.width), H = Double(img.height)
-                      let boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
+                      var boxes = r.map { Box(Double($0.x1) * W, Double($0.y1) * H, Double($0.x2) * W, Double($0.y2) * H, Double($0.conf)) }
+                      // far-away benches/props look like a crouching player to the detector: a small box that's WIDER
+                      // than tall only counts if a name tag or health bar floats above it
+                      let unitPx = (fg.myH ?? 0.15) * H
+                      let before = boxes.count
+                      boxes = boxes.filter { b in
+                          b.h >= 0.5 * unitPx || b.w < 0.95 * b.h || self.reader.hasTag(b.x1, b.y1, b.x2, b.y2)
+                      }
+                      if boxes.count < before { info["props_ignored"] = before - boxes.count }
                       self.curImg = img
                       // round over: NEW GAME read on screen -> press the controller sequence, then no B for 10 s
                       // NEW GAME on screen (read even once in the last ~1 s): no B for 10 s from the latest sighting
@@ -1811,6 +1819,7 @@ jobs:
               var moves: [(String, Double)] = Cfg.MOVES      // M1 x3 then one of these
               var counterOn = Cfg.COUNTER_ON
               var stompKey: String? = Cfg.STOMP_KEY         // move for ragdolled enemies (nil = none)
+              var unblockKey: String? = Cfg.STOMP_KEY       // unblockable move for enemies who block (nil = none)
               var ui: UIRead? = nil
               var readAction: ((Box) -> [Double]?)? = nil     // enemy reader (set by the engine)
               var enemyAct: [Double]? = nil
@@ -1876,6 +1885,8 @@ jobs:
                   if let b = baseKit { moves = b.0; stompKey = b.1; counterOn = b.2 }
                   baseKit = nil; rampageAt = nil
               }
+              /// the unblockable move right now (Rampage: Water Stream Cutting Fist)
+              private var blockBreaker: String? { rampage ? "1" : unblockKey }
               var rcReadyAt = 0.0, rcTries = 0, rcLastTry = -1e9
               var thHist: [(Double, Double)] = []
               var spamStart: Double? = nil
@@ -2102,6 +2113,7 @@ jobs:
                   pressed[k] = now
                   ready[k] = now + cd
                   if k == "1" || k == "2" { finisherAt = now; finisherNeedsRise = false }
+                  if rampage && k == "2" { finalHuntLeft = false; stompKey = "1" }       // one shot - downed enemies get Water Stream after
               }
 
               // ---- one frame ----
@@ -2201,8 +2213,8 @@ jobs:
                           endRampage()
                       } else if el > 2.0 && baseKit == nil {
                           baseKit = (moves, stompKey, counterOn)
-                          moves = Cfg.RAMPAGE_MOVES
-                          stompKey = "1"                                       // Water Stream: unblockable + hits ragdolled
+                          moves = Cfg.RAMPAGE_MOVES                            // 1 Water Stream is in the normal rotation now
+                          stompKey = finalHuntLeft ? "2" : "1"                 // knocked-down enemy: The Final Hunt (can't dodge it)
                           counterOn = false
                       }
                   }
@@ -2476,13 +2488,13 @@ jobs:
                           _ = t
                           return
                       }
-                      if Cfg.GRAB_BLOCKER_ON, let sk = stompKey, guarding || notLanding, moveReady(sk, now),
+                      if Cfg.GRAB_BLOCKER_ON, let sk = blockBreaker, guarding || notLanding, moveReady(sk, now),
                          now - lastHit >= Cfg.MOVE_HIT_LOCK, now >= busyUntil {
                           pressMove(sk, 15.0, now)
                           busyUntil = now + Cfg.MOVE_PAUSE
                           m1s = 0
                           state = "GRAB"
-                          why = (guarding ? "enemy is blocking" : "my M1s are getting blocked") + " - Hunter's Grasp (can't be blocked)"
+                          why = (guarding ? "enemy is blocking" : "my M1s are getting blocked") + " - unblockable move"
                           return
                       }
                       if notLanding && Cfg.BLOCK_ON && now >= blockOk {
@@ -2492,9 +2504,12 @@ jobs:
                           return
                       }
                       if now - lastHit < Cfg.MOVE_HIT_LOCK { why += " | just got hit - no moves" }
-                      if m1s >= Cfg.M1S_BEFORE_MOVE && !guarding && (landing || !confirm) && now - lastHit >= Cfg.MOVE_HIT_LOCK {
+                      // Rampage: short cooldowns and armored moves - use them after 1 M1, and soon after getting hit
+                      let needM1s = rampage ? 1 : Cfg.M1S_BEFORE_MOVE
+                      let hitLock = rampage ? 0.4 : Cfg.MOVE_HIT_LOCK
+                      if m1s >= needM1s && !guarding && (landing || !confirm) && now - lastHit >= hitLock {
                           var ready: [String: Bool] = [:]
-                          for (k, _) in moves where !(Cfg.ENEMY_DOWN_ON && k == stompKey) { ready[k] = moveReady(k, now) }
+                          for (k, _) in moves where !(Cfg.ENEMY_DOWN_ON && k == stompKey && !rampage) { ready[k] = moveReady(k, now) }
                           var pickK: String? = nil
                           if rampage && finalHuntLeft && !guarding, let t = t, t.h >= 0.6 * unit, abs(t.cx - mx) < 0.7 * unit {
                               pressMove("2", 999, now)                  // The Final Hunt: one shot, only up close
@@ -3675,13 +3690,14 @@ jobs:
               /// Which moves the fight brain may press. In Serious Mode 1-4 are the ult moves: the brain presses none.
               func setKit(_ serious: Bool) {
                   if serious {
-                      fight.moves = []; fight.stompKey = nil
+                      fight.moves = []; fight.stompKey = nil; fight.unblockKey = nil
                   } else if grind {
                       fight.moves = [("1", 10.0), ("2", 14.0), ("4", 12.0)]   // Normal Punch, Consecutive Punches, Uppercut (no Shove)
-                      fight.stompKey = nil
+                      fight.stompKey = nil; fight.unblockKey = nil
                   } else {
                       fight.moves = [("1", 20.0), ("2", 15.0), ("4", 20.0)]   // Normal Punch, Consecutive Punches, Uppercut
                       fight.stompKey = "3"                                    // Shove: unblockable, hits downed players
+                      fight.unblockKey = "3"
                   }
               }
 
@@ -3985,6 +4001,28 @@ jobs:
                   if hpRecent.count > 5 { hpRecent.removeFirst() }
                   let m = hpRecent.sorted()[hpRecent.count / 2]
                   return m >= 0.999 ? raw : m
+              }
+
+              /// Is there a name tag or health bar floating above this box? Real TSB players have one (benches,
+              /// statues and other props never do). Needs read() to have run on this frame. Box in picture pixels.
+              func hasTag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) -> Bool {
+                  if W == 0 || H == 0 { return true }
+                  let w = x2 - x1, h = y2 - y1, cx = (x1 + x2) / 2
+                  let half = max(1.5 * w, 1.2 * h, 12)
+                  let xa = max(0, Int(cx - half)), xb = min(W, Int(cx + half))
+                  let ya = max(0, Int(y1 - 1.4 * h - 6)), yb = min(H, Int(y1 + 0.05 * h))
+                  if xb <= xa || yb <= ya { return true }
+                  var white = 0, bar = 0
+                  for y in ya..<yb {
+                      for x in xa..<xb {
+                          let (r, g, b) = px(x, y)
+                          let mx = max(r, g, b), mn = min(r, g, b)
+                          if mn >= 195 && mx - mn < 45 { white += 1 }                              // name text
+                          else if r > 165 && g > 165 && b < 110 { bar += 1 }                       // yellow bar outline
+                          else if g > 140 && g - r > 40 && g - b > 40 { bar += 1 }                 // green fill
+                      }
+                  }
+                  return white >= 4 || bar >= 6
               }
 
               @inline(__always) private func px(_ x: Int, _ y: Int) -> (Int, Int, Int) {
