@@ -1765,6 +1765,13 @@ jobs:
               static let DASH_ON = false
               static let DASH_CD = 2.5, DASH_MIN = 0.30, DASH_MAX = 0.60
               static let CHASE_DASH = true, CHASE_TIME = 0.4
+              // first contact (black box 8 Dec: every exchange started with the enemy DASHING in from far - size
+              // 0.12-0.19 of mine to 0.7-1.9 in ONE frame - while the bot was still walking in)
+              static let DASHIN_GROW = 2.2, DASHIN_WINDOW = 0.3   // that fast a jump in size = they dashed at me
+              static let DASHIN_COUNTER_P = 0.5                   // ...then counter (if ready) half the time, else block
+              static let NEUTRAL_ON = true                        // at their dash range: don't just walk into it - mix it up
+              static let NEUTRAL_MIN = 0.15, NEUTRAL_MAX = 0.5    // enemy size (x mine) = dash range
+              static let NEUTRAL_DASH_P = 0.45, NEUTRAL_WAIT_P = 0.35   // rest: walk in
               static let TURN_GAIN = 0.15, TURN_MAX = 60.0, TURN_MAX_CLOSE = 60.0
               static let BEHIND_TURN = 60.0         // full speed: someone behind me is the worst place to be slow
               static let FOLLOW_MAX = 20.0
@@ -1878,6 +1885,7 @@ jobs:
               var blockOk = 0.0
               var downUntil = -1e9
               var finisherAt: Double? = nil, finisherNeedsRise = false
+              var neutralUntil = 0.0, neutralPlan = "walk", dashInAt = -1e9
               var rampageAt: Double? = nil, finalHuntLeft = true
               private var baseKit: ([(String, Double)], String?, Bool)? = nil
               var rampage: Bool { baseKit != nil }
@@ -2325,8 +2333,26 @@ jobs:
                   }
                   if Cfg.BLOCK_ON && now >= blockOk && now >= busyUntil && closeEnemy {
                       var w: String? = nil
+                      // did they just dash at me? (size jumped a lot within a few frames)
+                      var dashIn = false
+                      if let t = t, t.h >= 0.55 * unit, abs(t.cx - mx) < 1.5 * unit, now - dashInAt > 1.0 {
+                          let recent = zip(geoT, geoHist).filter { now - $0.0 <= Cfg.DASHIN_WINDOW && now - $0.0 > 0.01 }.compactMap { $0.1?.1 }
+                          if let mn = recent.min(), t.h / unit >= Cfg.DASHIN_GROW * mn { dashIn = true }
+                      }
                       if hit && (now < counterReady || !counterOn) {
                           w = "getting hit, counter not ready - BLOCK"
+                      } else if dashIn {
+                          dashInAt = now
+                          if counterOn && now >= counterReady && !slotRed(Cfg.COUNTER_KEY) && Double.random(in: 0..<1) < Cfg.DASHIN_COUNTER_P {
+                              walkTo(false)
+                              inp.key(Cfg.COUNTER_KEY)
+                              lastSpam = now
+                              busyUntil = now + 0.8
+                              state = "COUNTER"
+                              why = "they dashed right at me - COUNTER"
+                              return
+                          }
+                          w = "they dashed right at me - BLOCK"
                       } else if now - downUntil < 0.3 {
                           w = "just got up with the enemy next to me - BLOCK"
                       } else if Cfg.READ_ACT_ON, let t = t, enemySwing >= Cfg.READ_BLOCK_P, t.h >= 0.6 * unit,
@@ -2596,6 +2622,38 @@ jobs:
                           state = "SIDE STEP"
                           why = "enemy off to my \(sxU > 0 ? "right" : "left") - side dash"
                           return
+                      }
+                      // at their dash range: walking straight in just hands them the first hit. Mix it up -
+                      // dash in myself and swing / wait for them to commit (dash-in check above blocks or counters) / walk in
+                      let szN = t.h / unit
+                      if Cfg.NEUTRAL_ON && !rampage && szN >= Cfg.NEUTRAL_MIN && szN <= Cfg.NEUTRAL_MAX && abs(t.cx - mx) < 0.6 * unit
+                          && !level && now >= busyUntil && now - lastHit > 0.6 {
+                          if now >= neutralUntil {
+                              let r = Double.random(in: 0..<1)
+                              if r < Cfg.NEUTRAL_DASH_P && now >= dashReady && abs(t.cx - mx) < 0.3 * unit {
+                                  neutralPlan = "dash"; neutralUntil = now + 0.6
+                              } else if r < Cfg.NEUTRAL_DASH_P + Cfg.NEUTRAL_WAIT_P {
+                                  neutralPlan = "wait"; neutralUntil = now + Double.random(in: 0.35..<0.9)
+                              } else {
+                                  neutralPlan = "walk"; neutralUntil = now + Double.random(in: 0.4..<0.8)
+                              }
+                              if neutralPlan == "dash" {
+                                  walkTo(true)
+                                  inp.key("q")                          // forward dash at them...
+                                  dashReady = now + Cfg.DASH_CD
+                                  lastM1 = -1e9                         // ...and swing the moment I'm there
+                                  neutralPlan = "walk"
+                                  state = "DASH IN"
+                                  why = String(format: "at their dash range (%.2f) - dashing in first", szN)
+                                  return
+                              }
+                          }
+                          if neutralPlan == "wait" {
+                              walkTo(false)
+                              state = "WAIT"
+                              why = String(format: "at their dash range (%.2f) - waiting for them to commit (block/counter ready)", szN)
+                              return
+                          }
                       }
                       // Rampage: Crushed Rock is a dash + grab - close the gap with it when they're in front at mid range
                       if rampage && moveReady("4", now) && now >= busyUntil && t.h >= 0.3 * unit && t.h <= 0.8 * unit
