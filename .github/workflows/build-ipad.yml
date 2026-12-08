@@ -1663,6 +1663,8 @@ jobs:
               static let RC_ON = true, RC_CD = 30.0, RC_TRY_EVERY = 0.35, RC_TRIES = 3
               // Hunter's Grasp is an unblockable grab: use it on an enemy that's blocking me
               static let GRAB_BLOCKER_ON = true
+              // enemy blocking up close: side dash around them while the camera stays locked on, then hit their side/back
+              static let CIRCLE_ON = true, CIRCLE_TIME = 0.4, CIRCLE_EVERY = 2.0, CIRCLE_GAIN = 1.3
               // side step only at real mid range - right next to the enemy it overshoots and ends up dashing away
               static let SIDE_STEP_MAX_SIZE = 0.8, SIDE_STEP_AFTER_REACH = 0.8
               static let ENEMY_FLAT = 1.6, ENEMY_DOWN_MIN = 0.2, ENEMY_DOWN_MAX = 4.0
@@ -1774,6 +1776,7 @@ jobs:
               var blockOk = 0.0
               var downUntil = -1e9
               var finisherAt: Double? = nil, finisherNeedsRise = false
+              var circleAt: Double? = nil, circleDir = 1.0, circleLast = -1e9
               var rcReadyAt = 0.0, rcTries = 0, rcLastTry = -1e9
               var thHist: [(Double, Double)] = []
               var spamStart: Double? = nil
@@ -2308,6 +2311,24 @@ jobs:
                   }
                   if reach { inReachAt = now }
 
+                  // side dashing around a blocker: keep the camera on them the whole dash, then swing from the side
+                  if let ca = circleAt {
+                      if now - ca < Cfg.CIRCLE_TIME {
+                          walkTo(false)
+                          if let t = t {
+                              aim(t.cx - mx, W, gain: Cfg.CIRCLE_GAIN)
+                          } else {
+                              inp.turn(-circleDir * Cfg.BEHIND_TURN)      // dashed right -> they're on my left now
+                              turned(-circleDir * Cfg.BEHIND_TURN, W)
+                          }
+                          state = "CIRCLE"
+                          why = "side dashing around their block - camera stays on them"
+                          return
+                      }
+                      circleAt = nil
+                      lastM1 = -1e9                                       // swing right away
+                  }
+
                   // attack
                   if reach || (t == nil && lastSeenClose && now - inReachAt < Cfg.KEEP_SWINGING) {
                       state = "ATTACK"
@@ -2346,6 +2367,20 @@ jobs:
                           m1s = 0
                           state = "GRAB"
                           why = (guarding ? "enemy is blocking" : "my M1s are getting blocked") + " - Hunter's Grasp (can't be blocked)"
+                          return
+                      }
+                      if Cfg.CIRCLE_ON, guarding || notLanding, let t = t, now >= dashReady, now >= busyUntil,
+                         now - circleLast >= Cfg.CIRCLE_EVERY, now - lastHit >= 0.4 {
+                          circleDir = Double.random(in: 0..<1) < 0.5 ? 1 : -1
+                          if abs(t.cx - mx) > 0.25 * unit { circleDir = t.cx >= mx ? 1 : -1 }   // go round the side they're leaning to
+                          walkTo(false)
+                          inp.sideDash(circleDir)
+                          dashReady = now + Cfg.DASH_CD
+                          circleAt = now
+                          circleLast = now
+                          m1s = 0
+                          state = "CIRCLE"
+                          why = (guarding ? "enemy is blocking" : "my M1s are getting blocked") + " - side dash around them"
                           return
                       }
                       if notLanding && Cfg.BLOCK_ON && now >= blockOk {
