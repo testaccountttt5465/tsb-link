@@ -1565,9 +1565,11 @@ jobs:
               func sideDash(_ dir: Double)         // dash left (-1) / right (+1)
               func backDash()
               func jump()
+              func pendingTurn() -> Double         // screen widths the camera will still turn (already sent, not on screen yet)
           }
 
           extension BotInput {
+              func pendingTurn() -> Double { 0 }
               func retreat(_ side: Double) {}
               func sideDash(_ dir: Double) {}
               func backDash() {}
@@ -1663,8 +1665,6 @@ jobs:
               static let RC_ON = true, RC_CD = 30.0, RC_TRY_EVERY = 0.35, RC_TRIES = 3
               // Hunter's Grasp is an unblockable grab: use it on an enemy that's blocking me
               static let GRAB_BLOCKER_ON = true
-              // enemy blocking up close: side dash around them while the camera stays locked on, then hit their side/back
-              static let CIRCLE_ON = true, CIRCLE_TIME = 0.4, CIRCLE_EVERY = 2.0, CIRCLE_GAIN = 1.3
               // side step only at real mid range - right next to the enemy it overshoots and ends up dashing away
               static let SIDE_STEP_MAX_SIZE = 0.8, SIDE_STEP_AFTER_REACH = 0.8
               static let ENEMY_FLAT = 1.6, ENEMY_DOWN_MIN = 0.2, ENEMY_DOWN_MAX = 4.0
@@ -1672,10 +1672,10 @@ jobs:
               static let DASH_CD = 2.5, DASH_MIN = 0.30, DASH_MAX = 0.60
               static let CHASE_DASH = true, CHASE_TIME = 0.4
               static let TURN_GAIN = 0.15, TURN_MAX = 60.0, TURN_MAX_CLOSE = 60.0
-              static let BEHIND_TURN = 40.0
+              static let BEHIND_TURN = 60.0         // full speed: someone behind me is the worst place to be slow
               static let FOLLOW_MAX = 20.0
               static let PX_PER_COUNT = 2.4
-              static let SEEK_SPEED = 600.0
+              static let SEEK_SPEED = 900.0         // full-speed look-around (the controller camera is slow)
               static let BESIDE_WAIT = 0.5
               static let DOWN_MAX = 3.0
               static let WALK_MAX_ANGLE = 0.20
@@ -1776,7 +1776,6 @@ jobs:
               var blockOk = 0.0
               var downUntil = -1e9
               var finisherAt: Double? = nil, finisherNeedsRise = false
-              var circleAt: Double? = nil, circleDir = 1.0, circleLast = -1e9
               var rcReadyAt = 0.0, rcTries = 0, rcLastTry = -1e9
               var thHist: [(Double, Double)] = []
               var spamStart: Double? = nil
@@ -2311,24 +2310,6 @@ jobs:
                   }
                   if reach { inReachAt = now }
 
-                  // side dashing around a blocker: keep the camera on them the whole dash, then swing from the side
-                  if let ca = circleAt {
-                      if now - ca < Cfg.CIRCLE_TIME {
-                          walkTo(false)
-                          if let t = t {
-                              aim(t.cx - mx, W, gain: Cfg.CIRCLE_GAIN)
-                          } else {
-                              inp.turn(-circleDir * Cfg.BEHIND_TURN)      // dashed right -> they're on my left now
-                              turned(-circleDir * Cfg.BEHIND_TURN, W)
-                          }
-                          state = "CIRCLE"
-                          why = "side dashing around their block - camera stays on them"
-                          return
-                      }
-                      circleAt = nil
-                      lastM1 = -1e9                                       // swing right away
-                  }
-
                   // attack
                   if reach || (t == nil && lastSeenClose && now - inReachAt < Cfg.KEEP_SWINGING) {
                       state = "ATTACK"
@@ -2367,20 +2348,6 @@ jobs:
                           m1s = 0
                           state = "GRAB"
                           why = (guarding ? "enemy is blocking" : "my M1s are getting blocked") + " - Hunter's Grasp (can't be blocked)"
-                          return
-                      }
-                      if Cfg.CIRCLE_ON, guarding || notLanding, let t = t, now >= dashReady, now >= busyUntil,
-                         now - circleLast >= Cfg.CIRCLE_EVERY, now - lastHit >= 0.4 {
-                          circleDir = Double.random(in: 0..<1) < 0.5 ? 1 : -1
-                          if abs(t.cx - mx) > 0.25 * unit { circleDir = t.cx >= mx ? 1 : -1 }   // go round the side they're leaning to
-                          walkTo(false)
-                          inp.sideDash(circleDir)
-                          dashReady = now + Cfg.DASH_CD
-                          circleAt = now
-                          circleLast = now
-                          m1s = 0
-                          state = "CIRCLE"
-                          why = (guarding ? "enemy is blocking" : "my M1s are getting blocked") + " - side dash around them"
                           return
                       }
                       if notLanding && Cfg.BLOCK_ON && now >= blockOk {
@@ -2434,6 +2401,16 @@ jobs:
                       behindSide = side
                       inp.turn(side * Cfg.BEHIND_TURN)
                       turned(side * Cfg.BEHIND_TURN, W)
+                      // right behind me: no need to wait for the camera - the character turns to the stick, so push
+                      // the stick at them and punch (the camera keeps turning meanwhile)
+                      if t.y2 - feet < 1.6 * unit && abs(t.cx - mx) < 1.2 * unit && now >= busyUntil && now - lastHit > 0.3 {
+                          state = "BEHIND HIT"
+                          why = "enemy right behind me - turning my character around and hitting while the camera catches up"
+                          if now - lastM1 >= p.M1_EVERY {
+                              if m1s == 0 || now - lastM1 > 1.5 { stringStart = now }
+                              m1(now)
+                          }
+                      }
                       return
                   }
 
@@ -2744,7 +2721,9 @@ jobs:
                   return max(-Cfg.FOLLOW_MAX, min(Cfg.FOLLOW_MAX, c))
               }
 
-              func aim(_ errPx: Double, _ W: Double, gain: Double = 1.0, follow: Double = 0.0, cap: Double? = nil) {
+              func aim(_ errIn: Double, _ W: Double, gain: Double = 1.0, follow: Double = 0.0, cap: Double? = nil) {
+                  // the picture is ~0.2 s old: take off the turn I already sent that isn't on screen yet (no overshoot)
+                  let errPx = errIn - inp.pendingTurn() * W
                   if abs(errPx) < 0.01 * W && abs(follow) < 1 { return }
                   var cp = cap ?? Cfg.TURN_MAX
                   if abs(errPx) > 0.3 * W, let l = last, l - trackStart >= 0.3 { cp = max(cp, Cfg.TURN_MAX_FAR) }
@@ -3287,6 +3266,7 @@ jobs:
 
               func release() {
                   walking = false; turnNow = 0; turned = false
+                  uPrev = 0; turnHist = []
                   send("R"); lastSent = ""
               }
 
@@ -3311,7 +3291,7 @@ jobs:
               }
               func backDash() { dirDash(0, 1); acts.append("BACK DASH") }
               func jump() { tap("A"); acts.append("JUMP") }
-              private var rxPrev = 0.0
+              private var rxPrev = 0.0, uPrev = 0.0
 
               /// Set by the Saitama brain: left stick for this frame only (overrides walking).
               var stickOverride: (Double, Double)? = nil
@@ -3320,10 +3300,27 @@ jobs:
                   if let b = BotSettings.buttonIndex[name] { send("K \(b)") }
               }
 
-              /// Stick value with Roblox's dead zone skipped (small turns still turn).
-              private func stick(_ v: Double) -> Double {
-                  if abs(v) < 0.01 { return 0 }
-                  return (v > 0 ? 1 : -1) * (0.22 + 0.78 * min(1, abs(v)))
+              /// Roblox's controller camera: dead zone 0.1, then speed = (e^(2x) - 1) / (e^2 - 1) of full speed
+              /// (measured on the TV black box: stick 0.3 / 0.5 / 0.7 / 0.85 -> 0.07 / 0.17 / 0.40 / 0.60 screens per s).
+              /// So turn speeds are asked for as a FRACTION OF FULL SPEED and turned into the stick value that gives it.
+              static let ROT_FULL = 0.9        // screen widths per second at full stick (default camera sensitivity)
+              static let CAM_LATENCY = 0.19    // stick sent -> turn shows up in the picture (TV black box: 3 frames)
+              private func stick(_ u: Double) -> Double {
+                  let a = min(1, abs(u))
+                  if a < 0.01 { return 0 }
+                  let x = 0.1 + 0.9 * log(1 + a * (exp(2.0) - 1)) / 2.0
+                  return (u > 0 ? 1 : -1) * min(1, x)
+              }
+              private var turnHist: [(Double, Double)] = []      // (time, fraction of full speed) as sent
+              func pendingTurn() -> Double {
+                  let now = Date().timeIntervalSince1970
+                  var s = 0.0
+                  for (k, e) in turnHist.enumerated() {
+                      let t1 = k + 1 < turnHist.count ? turnHist[k + 1].0 : now
+                      let a = max(e.0, now - PadInput.CAM_LATENCY)
+                      if t1 > a { s += e.1 * (t1 - a) }
+                  }
+                  return s * PadInput.ROT_FULL
               }
 
               /// Once per frame, after the brain: send both sticks.
@@ -3344,7 +3341,7 @@ jobs:
                       }
                   } else if let side = retreatSide {
                       lx = 0.6 * side; ly = 0.8                  // back and away
-                  } else if (state == "ATTACK" || state == "ENEMY DOWN" || state.hasPrefix("COPY")), let a = aim {
+                  } else if (state == "ATTACK" || state == "ENEMY DOWN" || state == "BEHIND HIT" || state.hasPrefix("COPY")), let a = aim {
                       // no shift lock on controller: punches go where the CHARACTER faces, so keep a light
                       // push on the stick toward the enemy - it turns me to face it (and creeps in a little)
                       let n = max(1e-6, (a.0 * a.0 + a.1 * a.1).squareRoot())
@@ -3352,11 +3349,16 @@ jobs:
                       lx = m * a.0 / n; ly = -m * a.1 / n
                   }
                   retreatSide = nil
-                  // camera: the picture arrives a bit late, so full-speed turns overshoot - smooth and cap it
-                  var rx = turned ? stick(turnNow / max(1, turnFull)) : 0
-                  rx = max(-0.85, min(0.85, 0.5 * rxPrev + 0.5 * rx))
-                  if abs(rx) < 0.24 { rx = turned && abs(turnNow) >= 0.5 ? (rx >= 0 ? 0.24 : -0.24) : 0 }
+                  // camera: turnFull counts = full speed. The brain already allows for the picture being late
+                  // (pendingTurn), so no heavy smoothing or 0.85 cap any more - full stick when it needs it.
+                  let u = turned ? max(-1, min(1, turnNow / max(1, turnFull))) : 0
+                  var uSent = 0.25 * uPrev + 0.75 * u
+                  if abs(uSent) < 0.01 { uSent = 0 }
+                  let rx = stick(uSent)
+                  uPrev = u
                   rxPrev = rx
+                  let tNow = Date().timeIntervalSince1970
+                  turnHist = turnHist.filter { tNow - $0.0 < 0.6 } + [(tNow, uSent)]
                   turnNow = 0; turned = false
                   let line = String(format: "S %.3f %.3f %.3f %.3f", lx, ly, rx, 0.0)
                   let now = Date().timeIntervalSince1970
