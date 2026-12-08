@@ -1660,10 +1660,12 @@ jobs:
               func backDash()
               func jump()
               func pendingTurn() -> Double         // screen widths the camera will still turn (already sent, not on screen yet)
+              func moveStick(_ x: Double, _ y: Double)   // left stick for this frame only (y + = back)
           }
 
           extension BotInput {
               func pendingTurn() -> Double { 0 }
+              func moveStick(_ x: Double, _ y: Double) {}
               func retreat(_ side: Double) {}
               func sideDash(_ dir: Double) {}
               func backDash() {}
@@ -1769,6 +1771,9 @@ jobs:
               // 0.12-0.19 of mine to 0.7-1.9 in ONE frame - while the bot was still walking in)
               static let DASHIN_GROW = 2.2, DASHIN_WINDOW = 0.3   // that fast a jump in size = they dashed at me
               static let DASHIN_COUNTER_P = 0.5                   // ...then counter (if ready) half the time, else block
+              // getting hurt with nobody close on screen (attacked from behind while heading somewhere else):
+              // stop, turn the character around and swing, spin the camera round fast, sometimes counter
+              static let BLIND_HIT_ON = true, BLIND_TIME = 1.4, BLIND_COUNTER_P = 0.4, BLIND_NET_DROP = 0.05
               static let NEUTRAL_ON = true                        // at their dash range: don't just walk into it - mix it up
               static let NEUTRAL_MIN = 0.15, NEUTRAL_MAX = 0.5    // enemy size (x mine) = dash range
               static let NEUTRAL_DASH_P = 0.45, NEUTRAL_WAIT_P = 0.35   // rest: walk in
@@ -1886,6 +1891,7 @@ jobs:
               var downUntil = -1e9
               var finisherAt: Double? = nil, finisherNeedsRise = false
               var neutralUntil = 0.0, neutralPlan = "walk", dashInAt = -1e9
+              var blindUntil = 0.0, blindDir = 1.0, blindDoneAt = -1e9
               var rampageAt: Double? = nil, finalHuntLeft = true
               private var baseKit: ([(String, Double)], String?, Bool)? = nil
               var rampage: Bool { baseKit != nil }
@@ -2211,6 +2217,39 @@ jobs:
                   if copyOn, let t = t, copyStep(t, unit: unit, mx: mx, feet: feet, W: W, H: H, now: now) { return }
 
                   let closeEnemy = (t != nil && t!.h >= 0.5 * unit) || (t == nil && lastSeenClose && now - targetSeen < 1.5)
+
+                  // hurt, but nobody close on screen: someone's hitting me from behind / off-screen
+                  let seeClose = t != nil && t!.h >= 0.45 * unit
+                  if Cfg.BLIND_HIT_ON && !seeClose && !isDown(me) {
+                      // SURE it's real damage, not a flicker of the health reader: net drop over the last 2 s
+                      let cur = hpHist.suffix(3).map { $0.1 }.sorted()
+                      let curMed = cur.isEmpty ? 1.0 : cur[cur.count / 2]
+                      let peak = hpHist.map { $0.1 }.max() ?? curMed
+                      let sure = now - lastHit < 0.6 && peak - curMed >= Cfg.BLIND_NET_DROP
+                      if sure && now >= blindUntil && now - blindDoneAt > 2.0 {
+                          blindUntil = now + Cfg.BLIND_TIME
+                          blindDir = target.map { $0.0 >= mx ? 1 : -1 } ?? behindSide      // the side I last saw someone on
+                          if counterOn && now >= counterReady && !slotRed(Cfg.COUNTER_KEY) && Double.random(in: 0..<1) < Cfg.BLIND_COUNTER_P {
+                              inp.key(Cfg.COUNTER_KEY)
+                              lastSpam = now
+                              why = "hit from somewhere I can't see - COUNTER"
+                          }
+                      }
+                      if now < blindUntil {
+                          walkTo(false)
+                          blockSet(false)
+                          inp.moveStick(0, 0.7)                        // character turns round to face behind me...
+                          if now - lastM1 >= p.M1_EVERY { m1(now) }      // ...and swings there
+                          inp.turn(blindDir * Cfg.BEHIND_TURN)           // camera spins round full speed to find them
+                          turned(blindDir * Cfg.BEHIND_TURN, W)
+                          state = "HIT FROM BEHIND"
+                          why = String(format: "losing health with nobody close on screen (-%.0f%%) - turning round, swinging", (peak - curMed) * 100)
+                          return
+                      }
+                  } else if now < blindUntil {
+                      blindUntil = 0                                   // found them - normal fighting takes over
+                      blindDoneAt = now
+                  }
 
                   // Rampage on: the 1-4 keys are the awakened moves now (4 is NOT the counter any more)
                   if let ra = rampageAt {
@@ -3522,6 +3561,7 @@ jobs:
 
               /// Set by the Saitama brain: left stick for this frame only (overrides walking).
               var stickOverride: (Double, Double)? = nil
+              func moveStick(_ x: Double, _ y: Double) { stickOverride = (x, y) }
 
               private func tap(_ name: String) {
                   if let b = BotSettings.buttonIndex[name] { send("K \(b)") }
