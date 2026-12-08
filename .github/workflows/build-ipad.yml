@@ -813,6 +813,7 @@ jobs:
                       self.input?.moveButtons = mb
                       self.minCrowd = mc; self.ultMove = um
                       self.saitama?.minCrowd = mc; self.saitama?.ultMove = um
+                      self.saitama?.grind = md == "grind"
                       self.settingsMeta = ["turnFull": tf, "moveButtons": mb, "mode": md, "minCrowd": mc, "ultMove": um]
                       if self.botOn && !on {
                           self.input?.release(); self.fight?.reset(); self.saitama?.fight.reset()
@@ -825,7 +826,7 @@ jobs:
                       if let i = self.input, (on && !self.botOn) || md != self.mode {      // fresh start
                           if md != self.mode { i.release() }
                           self.fight = FightBrain(i)
-                          let sb = SaitamaBot(i); sb.minCrowd = mc; sb.ultMove = um
+                          let sb = SaitamaBot(i); sb.minCrowd = mc; sb.ultMove = um; sb.grind = md == "grind"
                           self.saitama = sb
                           self.hookReader()
                       }
@@ -965,7 +966,7 @@ jobs:
                       let ngUp = nowNG - ngLast < 1.5
                       if ngUp && !self.ngWasUp {
                           let lost = self.stats.minHp(nowNG, within: 6) <= 0.05 || nowNG - self.stats.lastDeath < 8
-                          let key = (self.mode == "saitama" ? "saitama" : (self.copyEgg ? "copy-egg" : "normal"))
+                          let key = (self.mode != "garou" ? self.mode : (self.copyEgg ? "copy-egg" : "normal"))
                           var r = self.rounds[key] ?? [0, 0]
                           r[lost ? 1 : 0] += 1
                           self.rounds[key] = r
@@ -1015,7 +1016,7 @@ jobs:
                       let prm = self.tuneOn ? self.tuner.current : self.baseParams
                       fg.p = prm; sb.fight.p = prm; inp.turnFull = prm.turnFull
                       fg.copyOn = self.copyEgg
-                      let isSaitama = self.mode == "saitama"
+                      let isSaitama = self.mode == "saitama" || self.mode == "grind"
                       let fb = isSaitama ? sb.fight : fg
                       if isSaitama { sb.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
                       else { fg.step(boxes, W, H, Date().timeIntervalSince1970, ui: ui) }
@@ -1140,191 +1141,25 @@ jobs:
               @State private var tuneMsg = ""
               @State private var importing = false
 
-              var body: some View {
-                  VStack(spacing: 6) {
-                      HStack {
-                          TextField("TV IP", text: $host)
-                              .textFieldStyle(.roundedBorder)
-                              .keyboardType(.numbersAndPunctuation)
-                              .frame(maxWidth: 160)
-                          Button(link.connected || link.active ? "Disconnect" : "Connect") {
-                              if link.connected || link.active { bot = false; link.disconnect(user: true) } else { link.connect(host.trimmingCharacters(in: .whitespaces)) }
-                          }
-                          .buttonStyle(.borderedProminent)
-                          Toggle("Boxes", isOn: $showBoxes).fixedSize()
-                          Toggle("Touch", isOn: $control).fixedSize()
-                          Toggle("BOT", isOn: $bot).fixedSize().tint(.red)
-                              .disabled(!link.connected)
-                          Button("Save black box") {
-                              boxMsg = "saving..."
-                              brain.saveBlackBox { r in
-                                  switch r {
-                                  case .success(let url): boxMsg = "saved " + url.lastPathComponent; shareFile(url)
-                                  case .failure(let e): boxMsg = "black box failed: " + e.localizedDescription
-                                  }
-                              }
-                          }
-                          .buttonStyle(.bordered)
-                          Text(boxMsg).font(.caption2).lineLimit(1)
-                          Spacer()
-                      }
-                      HStack {
-                          Text(link.status).lineLimit(1)
-                          Spacer()
-                          Text(String(format: "stream %.0f fps   detect %.0f ms   ping %.0f ms   boxes %d",
-                                      link.streamFPS, brain.detectMs, link.pingMs, brain.dets.count))
-                              .monospacedDigit()
-                      }
-                      .font(.caption)
-                      HStack {
-                          Text("Turn speed").font(.caption)
-                          Slider(value: Binding(get: { -log10(settings.turnFull) },
-                                                set: { settings.turnFull = pow(10, -$0); brain.setBot(bot, settings: settings) }),
-                                 in: -2.4 ... -1.0).frame(maxWidth: 160)
-                          Picker("Mode", selection: Binding(get: { settings.mode }, set: { settings.mode = $0; brain.setBot(bot, settings: settings) })) {
-                              Text("Garou fighter").tag("garou")
-                              Text("Saitama ult grind").tag("saitama")
-                          }
-                          .pickerStyle(.menu).fixedSize()
-                          if settings.mode == "saitama" {
-                              Stepper("ult at \(settings.minCrowd)+ players", value: Binding(get: { settings.minCrowd },
-                                      set: { settings.minCrowd = $0; brain.setBot(bot, settings: settings) }), in: 1 ... 10)
-                                  .font(.caption).fixedSize()
-                              Picker("Ult move", selection: Binding(get: { settings.ultMove }, set: { settings.ultMove = $0; brain.setBot(bot, settings: settings) })) {
-                                  Text("Random").tag("random")
-                                  Text("Table Flip").tag("table")
-                                  Text("Serious Punch").tag("serious")
-                              }
-                              .pickerStyle(.menu).fixedSize()
-                          }
-                          Spacer()
-                      }
-                      HStack {
-                          Text("Buttons:").font(.caption)
-                          ForEach(0..<4, id: \.self) { i in
-                              Picker("\(i + 1)", selection: Binding(get: { settings.moveButtons[i] },
-                                                                   set: { settings.moveButtons[i] = $0; brain.setBot(bot, settings: settings) })) {
-                                  ForEach(BotSettings.buttonNames, id: \.self) { Text("\(i + 1) = \($0)").tag($0) }
-                              }
-                              .pickerStyle(.menu).fixedSize()
-                          }
-                          Spacer()
-                      }
-                      HStack {
-                          Toggle("Link PC bot", isOn: Binding(get: { settings.linkOn }, set: { settings.linkOn = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          TextField("PC IP", text: Binding(get: { settings.pcIP }, set: { settings.pcIP = $0; brain.setBot(bot, settings: settings) }))
-                              .font(.caption.monospaced()).keyboardType(.numbersAndPunctuation).autocorrectionDisabled().frame(width: 110)
-                          Text(brain.peerStatus).font(.caption2).foregroundColor(.secondary)
-                          Toggle("AI brain", isOn: Binding(get: { settings.aiOn }, set: { settings.aiOn = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Toggle("Mimic PC", isOn: Binding(get: { settings.mimicOn }, set: { settings.mimicOn = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Toggle("Follow", isOn: Binding(get: { settings.followOn }, set: { settings.followOn = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          TextField("you", text: Binding(get: { settings.followName }, set: { settings.followName = $0; brain.setBot(bot, settings: settings) }))
-                              .font(.caption).autocorrectionDisabled().textInputAutocapitalization(.never).frame(width: 70)
-                          Toggle("Copy egg", isOn: Binding(get: { settings.copyEgg }, set: { settings.copyEgg = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Toggle("Freeze 10s", isOn: Binding(get: { settings.ngFreeze }, set: { settings.ngFreeze = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Toggle("Auto NEW GAME", isOn: Binding(get: { settings.ngAuto }, set: { settings.ngAuto = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Toggle("tap it", isOn: Binding(get: { settings.ngTap }, set: { settings.ngTap = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Text("buttons:").font(.caption)
-                          TextField(BotSettings.ngDefault, text: Binding(get: { settings.ngSeq },
-                                    set: { settings.ngSeq = $0; brain.setBot(bot, settings: settings) }))
-                              .font(.caption.monospaced()).textInputAutocapitalization(.characters).autocorrectionDisabled()
-                              .frame(maxWidth: 220)
-                          Button("Test") { brain.pressNewGame(settings.ngSeq) }.font(.caption)
-                          Button("Reset") { settings.ngSeq = BotSettings.ngDefault; brain.setBot(bot, settings: settings) }.font(.caption)
-                          Text("A B X Y SEL START U D L R").font(.caption2).foregroundColor(.secondary)
-                          Spacer()
-                      }
-                      Text(brain.botLine.isEmpty ? link.tvMsg : brain.botLine + "   | TV: " + link.tvMsg)
-                          .font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                      Text(brain.uiLine).font(.caption).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
-                      HStack {
-                          Toggle("Auto-tune", isOn: Binding(get: { settings.tuneOn }, set: { settings.tuneOn = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Toggle("Spare", isOn: Binding(get: { settings.friend1On }, set: { settings.friend1On = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          TextField("name", text: Binding(get: { settings.friend1 }, set: { settings.friend1 = $0; brain.setBot(bot, settings: settings) }))
-                              .font(.caption).autocorrectionDisabled().textInputAutocapitalization(.never).frame(width: 90)
-                          Toggle("Spare", isOn: Binding(get: { settings.friend2On }, set: { settings.friend2On = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          TextField("name", text: Binding(get: { settings.friend2 }, set: { settings.friend2 = $0; brain.setBot(bot, settings: settings) }))
-                              .font(.caption).autocorrectionDisabled().textInputAutocapitalization(.never).frame(width: 90)
-                          Toggle("Keep running in background", isOn: Binding(get: { bgRun },
-                                 set: { bgRun = $0; KeepAlive.shared.set($0 && link.connected) }))
-                              .fixedSize().font(.caption)
-                          Toggle("Save training data", isOn: Binding(get: { settings.trainOn }, set: { settings.trainOn = $0; brain.setBot(bot, settings: settings) }))
-                              .fixedSize().font(.caption)
-                          Button("Export settings") {
-                              brain.exportTune { r in
-                                  switch r {
-                                  case .success(let url): tuneMsg = "exported tuned.json"; shareFile(url)
-                                  case .failure(let e): tuneMsg = "export failed: " + e.localizedDescription
-                                  }
-                              }
-                          }.buttonStyle(.bordered).font(.caption)
-                          Button("Import") { importing = true }.buttonStyle(.bordered).font(.caption)
-                          Button("Reset tune") { brain.resetTune() }.buttonStyle(.bordered).font(.caption)
-                          Text(tuneMsg).font(.caption2)
-                          Spacer()
-                      }
-                      if settings.tuneOn {
-                          HStack {
-                              Text(brain.roundsLine.isEmpty ? brain.roundsText() : brain.roundsLine).font(.caption2).monospacedDigit().foregroundColor(.green)
-                              Button("reset") { brain.resetRounds() }.font(.caption2)
-                          }
-                          Text(brain.tuneLine + "   |   " + brain.tuneBest).font(.caption2).monospacedDigit().foregroundColor(.orange)
-                              .frame(maxWidth: .infinity, alignment: .leading)
-                          if let lastLog = brain.tuneLog.last {
-                              Text("last: " + lastLog).font(.caption2).foregroundColor(.orange).frame(maxWidth: .infinity, alignment: .leading)
-                          }
-                      }
-                      if !brain.scoreLine.isEmpty {
-                          Text("score: " + brain.scoreLine).font(.caption2).monospacedDigit().foregroundColor(.cyan)
-                              .frame(maxWidth: .infinity, alignment: .leading)
-                      }
-                      Text(brain.info).font(.caption2).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+              /// Binding to a setting that also tells the brain.
+              private func bind<T>(_ kp: ReferenceWritableKeyPath<BotSettings, T>) -> Binding<T> {
+                  Binding(get: { settings[keyPath: kp] }, set: { settings[keyPath: kp] = $0; brain.setBot(bot, settings: settings) })
+              }
 
-                      GeometryReader { geo in
-                          let fit = fitRect(geo.size, link.image?.size ?? CGSize(width: 16, height: 9))
-                          ZStack(alignment: .topLeading) {
-                              Color.black
-                              if let img = link.image {
-                                  Image(uiImage: img).resizable().frame(width: fit.width, height: fit.height).offset(x: fit.minX, y: fit.minY)
-                              } else {
-                                  Text("Connect to the TV to see its screen here").foregroundColor(.gray)
-                                      .frame(maxWidth: .infinity, maxHeight: .infinity)
-                              }
-                              if showBoxes {
-                                  ForEach(Array(brain.dets.enumerated()), id: \.offset) { _, d in
-                                      box(CGRect(x: d.x1, y: d.y1, width: d.x2 - d.x1, height: d.y2 - d.y1), fit, .red, 2)
-                                  }
-                                  if let m = brain.meBox { box(m, fit, .blue, 3) }
-                                  if let t = brain.targetBox {
-                                      box(t, fit, .green, 3)
-                                      if !brain.targetLabel.isEmpty {
-                                          Text(brain.targetLabel).font(.caption2.bold()).foregroundColor(.green)
-                                              .padding(2).background(Color.black.opacity(0.6))
-                                              .position(x: fit.minX + t.midX * fit.width, y: max(8, fit.minY + t.minY * fit.height - 10))
-                                      }
-                                  }
-                                  if let c = brain.crowdBox { box(c, fit, .yellow, 3) }
-                              }
-                              if control && link.image != nil {
-                                  TouchPad(send: { link.send($0) })
-                                      .frame(width: fit.width, height: fit.height)
-                                      .offset(x: fit.minX, y: fit.minY)
-                              }
+              var body: some View {
+                  VStack(spacing: 8) {
+                      topBar
+                      HStack(alignment: .top, spacing: 10) {
+                          VStack(spacing: 8) {
+                              screen
+                              statusPanel
                           }
+                          sidebar.frame(width: 330)
                       }
                   }
-                  .padding(8)
+                  .padding(10)
+                  .background(LinearGradient(colors: [Color(white: 0.07), Color(white: 0.12)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                  .preferredColorScheme(.dark)
                   .onAppear {
                       let b = brain
                       link.onFrame = { cg, jpg, t in b.frame(cg, jpg, t) }
@@ -1337,6 +1172,257 @@ jobs:
                   .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { r in
                       if case .success(let url) = r { brain.importTune(url) { tuneMsg = $0 } }
                   }
+              }
+
+              // ---------------- top bar ----------------
+              private var topBar: some View {
+                  HStack(spacing: 10) {
+                      Text("TSB Link").font(.title3.weight(.heavy))
+                      HStack(spacing: 6) {
+                          Image(systemName: "tv").foregroundColor(.secondary)
+                          TextField("TV IP", text: $host)
+                              .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                              .font(.callout.monospaced()).frame(width: 130)
+                      }
+                      .padding(.horizontal, 10).padding(.vertical, 7)
+                      .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                      Button(link.connected || link.active ? "Disconnect" : "Connect") {
+                          if link.connected || link.active { bot = false; link.disconnect(user: true) } else { link.connect(host.trimmingCharacters(in: .whitespaces)) }
+                      }
+                      .buttonStyle(.borderedProminent).tint(link.connected ? .gray : .blue)
+                      Picker("Mode", selection: bind(\.mode)) {
+                          Text("Garou").tag("garou")
+                          Text("Saitama").tag("saitama")
+                          Text("Ult grind").tag("grind")
+                      }
+                      .pickerStyle(.segmented).frame(width: 250)
+                      Spacer(minLength: 6)
+                      chip(String(format: "%.0f fps", link.streamFPS), "film")
+                      chip(String(format: "%.0f ms", brain.detectMs), "cpu")
+                      chip(String(format: "%.0f ms", link.pingMs), "wifi")
+                      Button {
+                          bot.toggle()
+                      } label: {
+                          Label(bot ? "BOT ON" : "BOT OFF", systemImage: bot ? "bolt.fill" : "bolt.slash")
+                              .font(.headline).padding(.horizontal, 14).padding(.vertical, 8)
+                              .background(bot ? Color.red : Color.white.opacity(0.12), in: Capsule())
+                              .foregroundColor(.white)
+                      }
+                      .disabled(!link.connected)
+                      .opacity(link.connected ? 1 : 0.45)
+                  }
+              }
+
+              private func chip(_ text: String, _ icon: String) -> some View {
+                  Label(text, systemImage: icon).font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                      .padding(.horizontal, 8).padding(.vertical, 5)
+                      .background(Color.white.opacity(0.06), in: Capsule())
+                      .lineLimit(1).fixedSize()
+              }
+
+              // ---------------- TV picture ----------------
+              private var screen: some View {
+                  GeometryReader { geo in
+                      let fit = fitRect(geo.size, link.image?.size ?? CGSize(width: 16, height: 9))
+                      ZStack(alignment: .topLeading) {
+                          Color.black
+                          if let img = link.image {
+                              Image(uiImage: img).resizable().frame(width: fit.width, height: fit.height).offset(x: fit.minX, y: fit.minY)
+                          } else {
+                              VStack(spacing: 8) {
+                                  Image(systemName: "tv.slash").font(.largeTitle)
+                                  Text("Connect to the TV to see its screen here")
+                              }
+                              .foregroundColor(.gray).frame(maxWidth: .infinity, maxHeight: .infinity)
+                          }
+                          if showBoxes {
+                              ForEach(Array(brain.dets.enumerated()), id: \.offset) { _, d in
+                                  box(CGRect(x: d.x1, y: d.y1, width: d.x2 - d.x1, height: d.y2 - d.y1), fit, .red.opacity(0.7), 1.5)
+                              }
+                              if let m = brain.meBox { box(m, fit, .blue, 3) }
+                              if let t = brain.targetBox {
+                                  box(t, fit, .green, 3)
+                                  if !brain.targetLabel.isEmpty {
+                                      Text(brain.targetLabel).font(.caption2.bold()).foregroundColor(.green)
+                                          .padding(3).background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+                                          .position(x: fit.minX + t.midX * fit.width, y: max(8, fit.minY + t.minY * fit.height - 10))
+                                  }
+                              }
+                              if let c = brain.crowdBox { box(c, fit, .yellow, 3) }
+                          }
+                          if control && link.image != nil {
+                              TouchPad(send: { link.send($0) })
+                                  .frame(width: fit.width, height: fit.height)
+                                  .offset(x: fit.minX, y: fit.minY)
+                          }
+                      }
+                  }
+                  .clipShape(RoundedRectangle(cornerRadius: 12))
+              }
+
+              // ---------------- what the bot is doing ----------------
+              private var statusPanel: some View {
+                  VStack(alignment: .leading, spacing: 4) {
+                      HStack(spacing: 6) {
+                          Circle().fill(link.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
+                          Text(link.status).font(.caption).lineLimit(1)
+                          Spacer()
+                          Text(brain.info).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                      }
+                      Text(brain.botLine.isEmpty ? link.tvMsg : brain.botLine)
+                          .font(.callout.weight(.semibold)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                      Text(brain.uiLine).font(.caption.monospacedDigit()).foregroundColor(.secondary).lineLimit(1)
+                      if !brain.scoreLine.isEmpty {
+                          Text("score: " + brain.scoreLine).font(.caption2.monospacedDigit()).foregroundColor(.cyan).lineLimit(1)
+                      }
+                      HStack {
+                          Text(brain.roundsLine.isEmpty ? brain.roundsText() : brain.roundsLine)
+                              .font(.caption2.monospacedDigit()).foregroundColor(.green).lineLimit(1)
+                          Button("reset") { brain.resetRounds() }.font(.caption2)
+                      }
+                      if settings.tuneOn {
+                          Text(brain.tuneLine + "   |   " + brain.tuneBest).font(.caption2.monospacedDigit()).foregroundColor(.orange).lineLimit(2)
+                      }
+                  }
+                  .padding(10)
+                  .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+              }
+
+              // ---------------- settings ----------------
+              private var sidebar: some View {
+                  ScrollView {
+                      VStack(spacing: 10) {
+                          card("Fight", "figure.boxing") {
+                              toggle("Copy egg's habits (Garou)", bind(\.copyEgg))
+                              HStack {
+                                  Text("Camera speed").font(.callout)
+                                  Slider(value: Binding(get: { -log10(settings.turnFull) },
+                                                        set: { settings.turnFull = pow(10, -$0); brain.setBot(bot, settings: settings) }),
+                                         in: -2.4 ... -1.0)
+                              }
+                              toggle("Auto-tune", bind(\.tuneOn))
+                              toggle("Show boxes", $showBoxes)
+                              toggle("Touch the TV with my finger", $control)
+                          }
+                          if settings.mode == "saitama" {
+                              card("Saitama", "flame") {
+                                  note("Fights normally. Ult full -> Serious Mode, then Omni Directional Punch when they're right in front, Death Counter only when low or sure it keeps getting hit, Table Flip after 40 s.")
+                              }
+                          }
+                          if settings.mode == "grind" {
+                              card("Ult grind", "flame") {
+                                  Stepper("Ult at \(settings.minCrowd)+ players", value: bind(\.minCrowd), in: 1 ... 10).font(.callout)
+                                  Picker("Ult move", selection: bind(\.ultMove)) {
+                                      Text("Random").tag("random")
+                                      Text("Table Flip").tag("table")
+                                      Text("Serious Punch").tag("serious")
+                                  }
+                                  .pickerStyle(.segmented)
+                              }
+                          }
+                          card("Controller buttons for moves", "gamecontroller") {
+                              HStack(spacing: 6) {
+                                  ForEach(0..<4, id: \.self) { i in
+                                      Menu {
+                                          ForEach(BotSettings.buttonNames, id: \.self) { b in
+                                              Button(b) { settings.moveButtons[i] = b; brain.setBot(bot, settings: settings) }
+                                          }
+                                      } label: {
+                                          VStack(spacing: 1) {
+                                              Text("\(i + 1)").font(.caption2).foregroundColor(.secondary)
+                                              Text(settings.moveButtons[i]).font(.callout.weight(.bold))
+                                          }
+                                          .frame(maxWidth: .infinity).padding(.vertical, 5)
+                                          .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                                      }
+                                  }
+                              }
+                          }
+                          card("Round over (NEW GAME)", "flag.checkered") {
+                              toggle("Freeze 10 s when it shows", bind(\.ngFreeze))
+                              toggle("Press NEW GAME by itself", bind(\.ngAuto))
+                              toggle("Tap it on screen instead", bind(\.ngTap))
+                              TextField(BotSettings.ngDefault, text: bind(\.ngSeq))
+                                  .font(.caption.monospaced()).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                                  .padding(7).background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                              HStack {
+                                  Button("Test") { brain.pressNewGame(settings.ngSeq) }
+                                  Button("Reset") { settings.ngSeq = BotSettings.ngDefault; brain.setBot(bot, settings: settings) }
+                                  Spacer()
+                                  Text("A B X Y SEL START U D L R").font(.caption2).foregroundColor(.secondary)
+                              }
+                              .font(.caption).buttonStyle(.bordered)
+                          }
+                          card("Don't attack", "person.2") {
+                              HStack { toggle("", bind(\.friend1On)).labelsHidden(); field("name", bind(\.friend1)) }
+                              HStack { toggle("", bind(\.friend2On)).labelsHidden(); field("name", bind(\.friend2)) }
+                          }
+                          card("PC", "desktopcomputer") {
+                              field("PC IP", bind(\.pcIP)).keyboardType(.numbersAndPunctuation)
+                              Text(brain.peerStatus).font(.caption2).foregroundColor(.secondary)
+                              toggle("Link PC bot (training)", bind(\.linkOn))
+                              toggle("AI brain (tsb_ai.py)", bind(\.aiOn))
+                              toggle("Mimic the PC player", bind(\.mimicOn))
+                              if settings.mimicOn {
+                                  HStack { toggle("Follow", bind(\.followOn)); field("you", bind(\.followName)) }
+                              }
+                          }
+                          card("Data", "externaldrive") {
+                              toggle("Save training data", bind(\.trainOn))
+                              toggle("Keep running in background", Binding(get: { bgRun }, set: { bgRun = $0; KeepAlive.shared.set($0 && link.connected) }))
+                              Button {
+                                  boxMsg = "saving..."
+                                  brain.saveBlackBox { r in
+                                      switch r {
+                                      case .success(let url): boxMsg = "saved " + url.lastPathComponent; shareFile(url)
+                                      case .failure(let e): boxMsg = "black box failed: " + e.localizedDescription
+                                      }
+                                  }
+                              } label: { Label("Save black box", systemImage: "record.circle").frame(maxWidth: .infinity) }
+                              .buttonStyle(.borderedProminent).tint(.orange)
+                              if !boxMsg.isEmpty { Text(boxMsg).font(.caption2).foregroundColor(.secondary).lineLimit(2) }
+                              HStack {
+                                  Button("Export tune") {
+                                      brain.exportTune { r in
+                                          switch r {
+                                          case .success(let url): tuneMsg = "exported tuned.json"; shareFile(url)
+                                          case .failure(let e): tuneMsg = "export failed: " + e.localizedDescription
+                                          }
+                                      }
+                                  }
+                                  Button("Import") { importing = true }
+                                  Button("Reset tune") { brain.resetTune() }
+                              }
+                              .font(.caption).buttonStyle(.bordered)
+                              if !tuneMsg.isEmpty { Text(tuneMsg).font(.caption2).foregroundColor(.secondary) }
+                          }
+                      }
+                      .padding(.bottom, 20)
+                  }
+              }
+
+              private func card<C: View>(_ title: String, _ icon: String, @ViewBuilder _ content: () -> C) -> some View {
+                  VStack(alignment: .leading, spacing: 8) {
+                      Label(title, systemImage: icon).font(.subheadline.weight(.bold)).foregroundColor(.white)
+                      content()
+                  }
+                  .padding(12)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+              }
+
+              private func toggle(_ title: String, _ b: Binding<Bool>) -> some View {
+                  Toggle(title, isOn: b).font(.callout).tint(.blue)
+              }
+
+              private func field(_ hint: String, _ b: Binding<String>) -> some View {
+                  TextField(hint, text: b)
+                      .font(.callout).autocorrectionDisabled().textInputAutocapitalization(.never)
+                      .padding(7).background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+              }
+
+              private func note(_ t: String) -> some View {
+                  Text(t).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
               }
 
               func box(_ r: CGRect, _ fit: CGRect, _ c: Color, _ w: CGFloat) -> some View {
@@ -1679,7 +1765,10 @@ jobs:
               static let BESIDE_WAIT = 0.5
               static let DOWN_MAX = 3.0
               static let WALK_MAX_ANGLE = 0.20
-              static let KEEP_SWINGING = 2.0
+              static let KEEP_SWINGING = 2.0      // (old: blind swinging for 2 s - it mostly hit air when they'd left)
+              // enemy hidden behind my own character: swing blind only a short moment, then only while there's proof
+              // they're still there - my hits landing (bar going up) or me getting hit
+              static let KEEP_SHORT = 0.6, PROOF_FRESH = 0.8
               static let MIN_CONF = 0.35
               static let RETREAT_HP = 0.15        // this low (for sure): stop fighting, back away, block rushes
               static let COMBOS_ON = true         // hit-confirm combos (the ult bar only rises when MY hits land)
@@ -1699,6 +1788,10 @@ jobs:
               static let POKE_MOVE_ON = false       // egg pokes 1-3 M1s then side dashes (M1 -> side dash 154x, M1 -> block 57x);
               static let POKE_DASH_P = 0.7         // the bot swung ~78 M1/min into trades. Not landing -> dash out (70%) or guard
               static let ULT_ON = true            // Garou: use Rampage (DPAD UP) when the bar is full
+              // Rampage (49 s): 1 Water Stream Cutting Fist (unblockable, hits ragdolled, 8.5 s), 2 The Final Hunt
+              // (once - lost if it misses), 3 Rock Splitting Fist (14 s), 4 Crushed Rock (dash + grab, unblockable, 9.5 s)
+              static let RAMPAGE_TIME = 49.0
+              static let RAMPAGE_MOVES: [(String, Double)] = [("1", 8.5), ("3", 14.0), ("4", 9.5)]
               static let READ_ACT_ON = false      // act on the enemy reader (watch-only until it's proven on enemies)
               static let READ_BLOCK_P = 0.80, READ_GUARD_P = 0.80
               static let SELF_SPOT = (0.49, 0.56)
@@ -1776,6 +1869,13 @@ jobs:
               var blockOk = 0.0
               var downUntil = -1e9
               var finisherAt: Double? = nil, finisherNeedsRise = false
+              var rampageAt: Double? = nil, finalHuntLeft = true
+              private var baseKit: ([(String, Double)], String?, Bool)? = nil
+              var rampage: Bool { baseKit != nil }
+              private func endRampage() {
+                  if let b = baseKit { moves = b.0; stompKey = b.1; counterOn = b.2 }
+                  baseKit = nil; rampageAt = nil
+              }
               var rcReadyAt = 0.0, rcTries = 0, rcLastTry = -1e9
               var thHist: [(Double, Double)] = []
               var spamStart: Double? = nil
@@ -1810,6 +1910,7 @@ jobs:
               }
 
               func reset() {
+                  endRampage()
                   combo = nil; comboStep = 0
                   target = nil
                   state = "SEEK"
@@ -2091,6 +2192,20 @@ jobs:
 
                   let closeEnemy = (t != nil && t!.h >= 0.5 * unit) || (t == nil && lastSeenClose && now - targetSeen < 1.5)
 
+                  // Rampage on: the 1-4 keys are the awakened moves now (4 is NOT the counter any more)
+                  if let ra = rampageAt {
+                      let el = now - ra
+                      let died = (hpHist.last?.1 ?? 1) <= 0.02
+                      let failed = el > 4 && (ui?.ult ?? 0) >= 0.985          // bar still full: it never went off
+                      if el > Cfg.RAMPAGE_TIME || died || failed {
+                          endRampage()
+                      } else if el > 2.0 && baseKit == nil {
+                          baseKit = (moves, stompKey, counterOn)
+                          moves = Cfg.RAMPAGE_MOVES
+                          stompKey = "1"                                       // Water Stream: unblockable + hits ragdolled
+                          counterOn = false
+                      }
+                  }
                   // getting combo'd: tap the counter
                   if counterOn && hit && closeEnemy && now >= counterReady && !slotRed(Cfg.COUNTER_KEY) && now - lastSpam >= Cfg.SPAM_EVERY {
                       inp.key(Cfg.COUNTER_KEY)
@@ -2188,6 +2303,8 @@ jobs:
                           walkTo(false)
                           inp.key("ult")
                           ultUsedAt = now
+                          rampageAt = now
+                          finalHuntLeft = true
                           busyUntil = now + 2.5
                           state = "ULT"
                           why = "ult full - RAMPAGE"
@@ -2307,13 +2424,31 @@ jobs:
                               && abs(target!.0 - mx) < 1.5 * unit)) {
                       reach = true
                       why = "enemy merged into my box (right in front of me) - swinging"
+                      // which side of me are they on? my box sticks out past my own body on their side
+                      if let me = me, let mw = myW {
+                          let sx = spot[0] * W, half = 0.5 * mw * W
+                          let outR = me.x2 - (sx + half), outL = (sx - half) - me.x1
+                          if max(outR, outL) > 0.25 * unit {
+                              let side: Double = outR > outL ? 1 : -1
+                              aim(side * 0.35 * unit, W, gain: 0.6)
+                              why += side > 0 ? " | they stick out on my right" : " | they stick out on my left"
+                          }
+                      }
                   }
                   if reach { inReachAt = now }
 
                   // attack
-                  if reach || (t == nil && lastSeenClose && now - inReachAt < Cfg.KEEP_SWINGING) {
+                  let proof = max(lastRise, lastHit)
+                  let proofFresh = now - proof < Cfg.PROOF_FRESH && proof > inReachAt - 0.3
+                  let hiddenSwing = t == nil && lastSeenClose
+                      && (now - inReachAt < Cfg.KEEP_SHORT || (proofFresh && now - inReachAt < 6.0))
+                  if reach || hiddenSwing {
                       state = "ATTACK"
-                      if !reach { why = "lost sight right in front of me - still swinging" }
+                      if !reach {
+                          why = now - inReachAt < Cfg.KEEP_SHORT ? "lost sight right in front of me - still swinging"
+                              : (now - lastRise < Cfg.PROOF_FRESH ? "can't see them (behind my character) but my hits land - keep going"
+                                 : "can't see them but they're hitting me - they're right here, swinging")
+                      }
                       if creep { why += " | stepping in" }
                       walkTo(creep)
                       if let t = t {
@@ -2323,7 +2458,7 @@ jobs:
                       }
                       let guarding = Cfg.READ_ACT_ON && enemyGuard >= Cfg.READ_GUARD_P
                       if guarding { why += " | enemy is blocking - saving my moves" }
-                      let confirm = Cfg.COMBOS_ON && ultKnown
+                      let confirm = Cfg.COMBOS_ON && ultKnown && !rampage      // the bar drains in Rampage: can't tell hits from it
                       let landing = now - lastRise < 0.7
                       if confirm { why += landing ? " | hits LANDING" : " | hits not landing" }
                       let notLanding = confirm && m1s >= 2 && !landing && now - stringStart > 0.9 && now - lastM1 > 0.25
@@ -2361,7 +2496,16 @@ jobs:
                           var ready: [String: Bool] = [:]
                           for (k, _) in moves where !(Cfg.ENEMY_DOWN_ON && k == stompKey) { ready[k] = moveReady(k, now) }
                           var pickK: String? = nil
-                          if Cfg.COMBOS_ON && ready[Cfg.COMBO_MAIN] == true {
+                          if rampage && finalHuntLeft && !guarding, let t = t, t.h >= 0.6 * unit, abs(t.cx - mx) < 0.7 * unit {
+                              pressMove("2", 999, now)                  // The Final Hunt: one shot, only up close
+                              finalHuntLeft = false
+                              busyUntil = now + 2.5
+                              m1s = 0
+                              state = "ULT MOVE"
+                              why = "right on them after my M1s - THE FINAL HUNT"
+                              return
+                          }
+                          if !rampage && Cfg.COMBOS_ON && ready[Cfg.COMBO_MAIN] == true {
                               pickK = Cfg.COMBO_MAIN
                           } else if Cfg.COMBOS_ON && confirm && landing, let cc = comboCatch, ready[cc] == true,
                                     now >= dashReady, m1s == 3, let t = t {
@@ -2436,6 +2580,16 @@ jobs:
                           sideStepAt = now
                           state = "SIDE STEP"
                           why = "enemy off to my \(sxU > 0 ? "right" : "left") - side dash"
+                          return
+                      }
+                      // Rampage: Crushed Rock is a dash + grab - close the gap with it when they're in front at mid range
+                      if rampage && moveReady("4", now) && now >= busyUntil && t.h >= 0.3 * unit && t.h <= 0.8 * unit
+                          && abs(t.cx - mx) < 0.4 * unit && !level && now - lastHit >= 0.4 {
+                          walkTo(false)
+                          pressMove("4", 9.5, now)
+                          busyUntil = now + 1.5
+                          state = "ULT MOVE"
+                          why = "they're in front, a bit away - CRUSHED ROCK (dash in + grab)"
                           return
                       }
                       walkTo(facing && !level)
@@ -3488,7 +3642,14 @@ jobs:
           import Foundation
           import CoreGraphics
 
-          /// Saitama (The Strongest Hero) ult grinder - for fun.
+          /// Saitama (The Strongest Hero).
+          /// DUEL mode (grind = false): fights for real - M1s, Normal Punch / Consecutive Punches / Uppercut after landed
+          ///  M1s, Shove (unblockable) on blockers and knocked-down enemies. Ult full -> Serious Mode, then:
+          ///   * Omni Directional Punch (grab ~4 tiles in front, kills) when they're right in front of me
+          ///   * Death Counter only when it's worth it: I'm low, or I'm SURE I keep losing health with them on me
+          ///     (players bait it a lot, so never just on a whim)
+          ///   * Table Flip if I've been Serious a long time with them around (nearest enemy dies)
+          /// ULT GRIND mode (grind = true): the old ult grinder below.
           ///  * no ult yet: fights like the normal bot (M1 x3 then Normal Punch / Consecutive Punches / Uppercut,
           ///    never Shove, no counter - Saitama has none) to fill the awakening bar
           ///  * bar full and health OK: DPAD UP (Serious Mode)
@@ -3506,6 +3667,23 @@ jobs:
               static let ULT_HP_OK = 0.45       // only go Serious with at least this much health
               static let LOW_HP = 0.30          // Serious + below this (and sure of it) = use it NOW
               static let TABLE_SLOT = "2", SERIOUS_SLOT = "3"   // Serious Mode: 1 Death Counter, 2 Table Flip, 3 Serious Punch, 4 Omni
+              static let DC_SLOT = "1", OMNI_SLOT = "4"
+              var grind = true { didSet { if grind != oldValue { setKit(false) } } }
+              private var seriousAt: Double? = nil
+              private var dcUntil = 0.0
+              private var kitBack: Double? = nil
+              /// Which moves the fight brain may press. In Serious Mode 1-4 are the ult moves: the brain presses none.
+              func setKit(_ serious: Bool) {
+                  if serious {
+                      fight.moves = []; fight.stompKey = nil
+                  } else if grind {
+                      fight.moves = [("1", 10.0), ("2", 14.0), ("4", 12.0)]   // Normal Punch, Consecutive Punches, Uppercut (no Shove)
+                      fight.stompKey = nil
+                  } else {
+                      fight.moves = [("1", 20.0), ("2", 15.0), ("4", 20.0)]   // Normal Punch, Consecutive Punches, Uppercut
+                      fight.stompKey = "3"                                    // Shove: unblockable, hits downed players
+                  }
+              }
 
               private var ultActive = false
               private var ultPressedAt = -1e9
@@ -3521,16 +3699,104 @@ jobs:
               init(_ inp: PadInput) {
                   self.inp = inp
                   fight = FightBrain(inp)
-                  fight.moves = [("1", 10.0), ("2", 14.0), ("4", 12.0)]   // Normal Punch, Consecutive Punches, Uppercut (no Shove)
                   fight.counterOn = false
-                  fight.stompKey = nil
                   fight.ultOn = false          // Serious Mode is handled here
                   fight.comboCatch = nil
+                  setKit(false)
               }
 
               var hp: Double { fight.hpHist.last?.1 ?? 1.0 }
 
               func step(_ boxes: [Box], _ W: Double, _ H: Double, _ now: Double, ui: UIRead) {
+                  if grind { grindStep(boxes, W, H, now, ui: ui) } else { duelStep(boxes, W, H, now, ui: ui) }
+              }
+
+              private func duelStep(_ boxes: [Box], _ W: Double, _ H: Double, _ now: Double, ui: UIRead) {
+                  last = now
+                  crowdRect = nil
+                  if let kb = kitBack, now >= kb { setKit(false); kitBack = nil }
+                  if now < dcUntil {                                     // Death Counter stance: let them hit me
+                      fight.health(ui.hp, now)
+                      fight.walkTo(false)
+                      inp.stickOverride = (0, 0)
+                      state = "DEATH COUNTER"
+                      why = String(format: "counter stance - waiting for them to hit me (%.0f s)", dcUntil - now)
+                      return
+                  }
+                  if seriousAt == nil {
+                      if let u = ui.ult { readySince = u >= 0.985 ? (readySince ?? now) : nil }
+                      let ready = readySince != nil && now - readySince! >= 0.6
+                      ultTries = ultTries.filter { now - $0 < 60 }
+                      if ready && hp >= 0.15 && now >= fight.busyUntil && !fight.blocking && now - fight.lastHit > 0.8
+                          && ultTries.count < 3 && now - ultPressedAt > 5 {
+                          fight.walkTo(false)
+                          inp.key("ult")
+                          ultPressedAt = now
+                          ultTries.append(now)
+                          seriousAt = now
+                          setKit(true)
+                          state = "SERIOUS"
+                          why = String(format: "ult full, hp %.0f%% - SERIOUS MODE", hp * 100)
+                          return
+                      }
+                      fight.step(boxes, W, H, now, ui: ui)
+                      state = fight.state
+                      why = fight.why + String(format: " | ult %.0f%%", (ui.ult ?? 0) * 100)
+                      return
+                  }
+                  // ---- Serious Mode (duel): keep fighting with M1s, pick the moment for ONE ult move ----
+                  let wait = now - seriousAt!
+                  if wait < 2.5 {
+                      fight.health(ui.hp, now)
+                      inp.stickOverride = (0, 0)
+                      state = "SERIOUS"; why = "turning serious..."
+                      return
+                  }
+                  if hp <= 0.02 {
+                      seriousAt = nil; setKit(false)
+                      state = "SEEK"; why = "died - Serious Mode is over"
+                      return
+                  }
+                  fight.step(boxes, W, H, now, ui: ui)
+                  let t = fight.seenTarget, me = fight.seenMe
+                  let unit = me?.h ?? ((fight.myH ?? 0.15) * H)
+                  let mx = me?.cx ?? fight.spot[0] * W
+                  let feet = me?.y2 ?? ((fight.feetY ?? 0.6) * H)
+                  let drops = fight.dropLog.filter { now - $0.0 < 2.5 }
+                  let hurt = drops.count >= 2 && drops.map { $0.1 }.reduce(0, +) >= 0.12    // sure: several real drops
+                  let close = t.map { $0.h >= 0.55 * unit } ?? (fight.lastSeenClose && now - fight.targetSeen < 1.0)
+                  let front = t.map { $0.h >= 0.6 * unit && abs($0.cx - mx) < 0.7 * unit && $0.y2 - feet < 0.5 * unit } ?? false
+                  let guarding = fight.enemyGuard >= Cfg.READ_GUARD_P
+                  var pick: (String, String)? = nil
+                  if (hp < SaitamaBot.LOW_HP || hurt) && close && now - fight.lastHit < 1.5 {
+                      pick = (SaitamaBot.DC_SLOT, String(format: "hp %.0f%%, they keep hitting me - DEATH COUNTER", hp * 100))
+                  } else if front && !guarding && now - fight.lastHit > 0.3 {
+                      pick = (SaitamaBot.OMNI_SLOT, "right in front of me - OMNI DIRECTIONAL PUNCH")
+                  } else if wait > 40, let tt = t, tt.h >= 0.35 * unit {
+                      pick = (SaitamaBot.TABLE_SLOT, "Serious for 40 s - TABLE FLIP (nearest enemy)")
+                  }
+                  if let pk = pick {
+                      let slot = pk.0, w = pk.1
+                      fight.walkTo(false)
+                      inp.key(slot)
+                      seriousAt = nil
+                      if slot == SaitamaBot.DC_SLOT {
+                          dcUntil = now + 10
+                          kitBack = now + 10.5
+                      } else {
+                          fight.busyUntil = now + 9
+                          kitBack = now + 9.5
+                      }
+                      state = "ULT"
+                      why = w
+                      return
+                  }
+                  state = "SERIOUS " + fight.state
+                  why = fight.why + " | Serious - waiting for the right moment"
+                      + String(format: " (hp %.0f%%)", hp * 100)
+              }
+
+              private func grindStep(_ boxes: [Box], _ W: Double, _ H: Double, _ now: Double, ui: UIRead) {
                   let dt = min(0.1, now - (last ?? (now - 0.033)))
                   last = now
                   let ult = ui.ult ?? 0
