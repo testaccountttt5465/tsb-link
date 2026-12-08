@@ -2374,7 +2374,9 @@ jobs:
                       var w: String? = nil
                       // did they just dash at me? (size jumped a lot within a few frames)
                       var dashIn = false
-                      if let t = t, t.h >= 0.55 * unit, abs(t.cx - mx) < 1.5 * unit, now - dashInAt > 1.0 {
+                      // (not right after MY OWN dash - then they "grow" because I flew at them: that's my free hit, not theirs)
+                      let myDashAgo = now - (dashReady - Cfg.DASH_CD)
+                      if let t = t, t.h >= 0.55 * unit, abs(t.cx - mx) < 1.5 * unit, now - dashInAt > 1.0, myDashAgo > 0.8 {
                           let recent = zip(geoT, geoHist).filter { now - $0.0 <= Cfg.DASHIN_WINDOW && now - $0.0 > 0.01 }.compactMap { $0.1?.1 }
                           if let mn = recent.min(), t.h / unit >= Cfg.DASHIN_GROW * mn { dashIn = true }
                       }
