@@ -1012,10 +1012,17 @@ jobs:
                           DispatchQueue.main.async { self.botLine = "NEW GAME seen - pressing " + sq }
                           return
                       }
-                      // friends: read name tags in the background, leave matching players out of targeting
-                      if self.friends.active {
+                      // name tags: read in the background - who's who (stick to the player I'm fighting), and friends
+                      self.friends.readAll = true
+                      do {
                           let me = boxes.filter { abs($0.cx - W / 2) < 0.12 * W && $0.y2 > 0.45 * H }.max { $0.h < $1.h }
                           self.friends.check(img, boxes, me: me, now: nowNG)
+                          let fr = self.friends
+                          let nm: (Box) -> String? = { b in fr.tag(b, now: nowNG) }
+                          fg.nameOf = nm; sb.fight.nameOf = nm
+                          if let on = (self.mode == "garou" ? fg : sb.fight).oppName { info["opp"] = on }
+                      }
+                      if self.friends.active {
                           let fr = self.friends, im = img
                           let ign: (Box) -> Bool = { b in fr.friend(b, img: im, now: nowNG) != nil }
                           fg.ignore = ign; sb.fight.ignore = ign
@@ -1802,6 +1809,9 @@ jobs:
               static let MOVE_HIT_LOCK = 1.0       // s after I get hit: no moves (they came out mid-combo, got punished)
               static let COAST_TIME = 0.35        // s to keep fighting where the enemy was when the detector misses it
               static let FAR_SWITCH_WAIT = 1.0    // s a small far player must be the only one before I leave a close fight
+              // who's who: after fighting someone up close, a FAR player that isn't them (name tag says someone else,
+              // or no tag read) doesn't pull me away for a while - I look for my opponent instead. Anyone CLOSE still counts.
+              static let OPP_HOLD = 5.0, OPP_HOLD_NONAME = 3.0
               static let SIDE_STEP_ON = true       // enemy off to my side at mid range: side dash TOWARD it (like egg)
               static let SIDE_STEP_EVERY = 2.5     // egg vs Flame (19 min): ~29 dashes/min, the bot did ~9
               static let SIDE_STEP_TOWARD = 1.0    // ...and only ~56% of side dashes went toward the enemy's side: mix it up
@@ -1909,6 +1919,11 @@ jobs:
               var lastHit = -1e9
               /// boxes to leave alone (friends) - set by the app each frame
               var ignore: ((Box) -> Bool)? = nil
+              /// name tag read on a box (any player) - set by the app each frame
+              var nameOf: ((Box) -> String?)? = nil
+              /// who I'm fighting (name tag read while they were close)
+              var oppName: String? = nil
+              private var holdCand: (Double, Double, Double)? = nil
               private var sideStepAt = -1e9
               var hpHist: [(Double, Double)] = []
               var seekDir = 1.0
@@ -2144,6 +2159,23 @@ jobs:
                   let maxH = min(0.75 * H, myH.map { 2.2 * $0 * H } ?? 0.75 * H)
                   let others = othersAll.filter { $0.h <= maxH && !(ignore?($0) ?? false) }   // (ignore: my friends)
                   var t = pick(others, W, H, now)
+                  // who's who: don't walk off to some far player while my opponent is probably still right around me
+                  let unitEst = (myH ?? 0.15) * H
+                  if let c = t, now - inReachAt < Cfg.OPP_HOLD, c.h < 0.45 * unitEst {
+                      let n = nameOf?(c)
+                      if !(n != nil && n == oppName) {
+                          if let hc = holdCand, hypot2(c.cx - hc.0, c.cy - hc.1) <= max(0.12 * W, 2.0 * c.h) {
+                              holdCand = (c.cx, c.cy, hc.2)
+                          } else {
+                              holdCand = (c.cx, c.cy, now)
+                          }
+                          let wait = (n != nil && oppName != nil) ? Cfg.OPP_HOLD : Cfg.OPP_HOLD_NONAME
+                          if now - holdCand!.2 < wait && now - inReachAt < wait { t = nil }
+                      }
+                  } else {
+                      holdCand = nil
+                  }
+                  if let c = t, c.h >= 0.45 * unitEst, let n = nameOf?(c) { oppName = n }     // that's who I'm fighting
                   // a different player far from the one I'm fighting: be sure before swinging the camera to it
                   if let c = t, let tg = target, now - targetSeen < 0.4 {
                       let r = targetRaw ?? tg
@@ -3022,6 +3054,9 @@ jobs:
               /// learned outfit colours per friend (average signature + how many reads)
               private var looks: [String: (sig: [Double], n: Int)] = [:]
               private(set) var lastSpotted: (String, Double)? = nil
+              /// read EVERY player's tag too (not just friends) - the fight brain uses it to know who's who
+              var readAll = false
+              private var tags: [(name: String, cx: Double, cy: Double, h: Double, t: Double)] = []
 
               static func clean(_ s: String) -> String {
                   String(s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(Character.init))
@@ -3044,7 +3079,7 @@ jobs:
               /// Kick off a tag read (about 3x a second) on up to 3 other players (biggest first).
               func check(_ img: CGImage, _ boxes: [Box], me: Box?, now: Double) {
                   lock.lock()
-                  if names.isEmpty || busy || now - lastCheck < 0.33 { lock.unlock(); return }
+                  if (names.isEmpty && !readAll) || busy || now - lastCheck < 0.33 { lock.unlock(); return }
                   busy = true; lastCheck = now
                   let nm = names
                   lock.unlock()
@@ -3052,6 +3087,7 @@ jobs:
                   let W = Double(img.width), H = Double(img.height)
                   q.async {
                       var hits: [(String, Box)] = []
+                      var anyTags: [(String, Box)] = []
                       for b in others {
                           // name tag + its hp bar sit just above the head
                           let r = CGRect(x: b.x1 - 0.9 * b.w, y: b.y1 - 0.75 * b.h, width: b.w * 2.8, height: 0.85 * b.h)
@@ -3064,6 +3100,12 @@ jobs:
                           req.minimumTextHeight = 0.05
                           if KeepAlive.background { req.usesCPUOnly = true }
                           try? VNImageRequestHandler(cgImage: crop, options: [:]).perform([req])
+                          // the name tag = the tallest line of text above them
+                          if let o = (req.results ?? []).max(by: { $0.boundingBox.height < $1.boundingBox.height }),
+                             let s = o.topCandidates(1).first?.string {
+                              let c = FriendSpotter.clean(s)
+                              if c.count >= 3 { anyTags.append((c, b)) }
+                          }
                           read: for o in req.results ?? [] {
                               for cand in o.topCandidates(3) {
                                   let t = FriendSpotter.clean(cand.string)
@@ -3074,6 +3116,8 @@ jobs:
                       var sigs: [(String, [Double])] = []
                       for (n, b) in hits { if let s = FriendSpotter.signature(img, b) { sigs.append((n, s)) } }
                       self.lock.lock()
+                      for (n, b) in anyTags { self.tags.append((n, b.cx, b.cy, b.h, now)) }
+                      self.tags = self.tags.filter { now - $0.t < 3 }
                       for (n, b) in hits {
                           self.seen.append((n, b.cx, b.cy, b.h, now))
                           self.lastSpotted = (n, now)
@@ -3109,6 +3153,18 @@ jobs:
                       if d < (best?.1 ?? 1e9) { best = (n, d) }
                   }
                   if let bst = best, bst.1 < 0.45 { return bst.0 }
+                  return nil
+              }
+
+              /// Name tag read on (about) this box lately - anybody, not just friends. nil = not read.
+              func tag(_ b: Box, now: Double) -> String? {
+                  lock.lock()
+                  let recent = tags
+                  lock.unlock()
+                  for s in recent.reversed() where now - s.t < 1.5 {
+                      let reach = max(s.h, b.h) * (0.8 + 1.5 * (now - s.t))
+                      if abs(s.cx - b.cx) < reach && abs(s.cy - b.cy) < reach && b.h > 0.5 * s.h && b.h < 2 * s.h { return s.name }
+                  }
                   return nil
               }
 
