@@ -2717,7 +2717,7 @@ jobs:
                               let r = Double.random(in: 0..<1)
                               if r < Cfg.NEUTRAL_DASH_P && now >= dashReady && abs(t.cx - mx) < 0.3 * unit {
                                   neutralPlan = "dash"; neutralUntil = now + 0.6
-                              } else if r < Cfg.NEUTRAL_DASH_P + Cfg.NEUTRAL_WAIT_P {
+                              } else if r < Cfg.NEUTRAL_DASH_P + Cfg.NEUTRAL_WAIT_P && neutralPlan != "wait" {
                                   neutralPlan = "wait"; neutralUntil = now + Double.random(in: 0.35..<0.9)
                               } else {
                                   neutralPlan = "walk"; neutralUntil = now + Double.random(in: 0.4..<0.8)
@@ -3014,7 +3014,6 @@ jobs:
                   inp.click()
                   lastM1 = now
                   m1s += 1
-                  if m1s % 4 == 0 { finisherAt = now; finisherNeedsRise = true }    // 4th M1 ragdolls
                   m1Times = m1Times.filter { now - $0 < 2 } + [now]
               }
 
