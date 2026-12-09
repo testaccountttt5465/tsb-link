@@ -1777,10 +1777,10 @@ jobs:
               // first contact (black box 8 Dec: every exchange started with the enemy DASHING in from far - size
               // 0.12-0.19 of mine to 0.7-1.9 in ONE frame - while the bot was still walking in)
               static let DASHIN_GROW = 2.2, DASHIN_WINDOW = 0.3   // that fast a jump in size = they dashed at me
-              static let DASHIN_COUNTER_P = 0.5                   // ...then counter (if ready) half the time, else block
+              static let DASHIN_COUNTER_P = 0.3                   // ...then counter (if ready) sometimes, else block
               // getting hurt with nobody close on screen (attacked from behind while heading somewhere else):
               // stop, turn the character around and swing, spin the camera round fast, sometimes counter
-              static let BLIND_HIT_ON = true, BLIND_TIME = 1.4, BLIND_COUNTER_P = 0.4, BLIND_NET_DROP = 0.05
+              static let BLIND_HIT_ON = true, BLIND_TIME = 1.4, BLIND_COUNTER_P = 0.2, BLIND_NET_DROP = 0.05
               static let NEUTRAL_ON = true                        // at their dash range: don't just walk into it - mix it up
               static let NEUTRAL_MIN = 0.15, NEUTRAL_MAX = 0.5    // enemy size (x mine) = dash range
               static let NEUTRAL_DASH_P = 0.45, NEUTRAL_WAIT_P = 0.35   // rest: walk in
@@ -1802,7 +1802,7 @@ jobs:
               static let COMBO_MAIN = "2", COMBO_CATCH = "1"
               static let SWITCH_FRAMES = 3        // a different far-away player must be picked this many frames in a row
               static let TURN_MAX_FAR = 85.0      // faster turn when the tracked enemy is far off to the side
-              static let SIDE_DODGE_ON = true
+              static let SIDE_DODGE_ON = false      // (dashed AWAY from people standing right there hitting me)
               static let RETREAT_ON = false        // backing away at low hp - off: it just lost the fight anyway
               static let CLOSE_SIDE_SWING = true   // enemy right next to me but off to the side: swing WHILE turning
               static let CLOSE_SIDE_SIZE = 0.85, CLOSE_SIDE_MAX = 1.7
@@ -1901,6 +1901,10 @@ jobs:
               var downUntil = -1e9
               var finisherAt: Double? = nil, finisherNeedsRise = false
               var neutralUntil = 0.0, neutralPlan = "walk", dashInAt = -1e9
+              /// MOVE GATE: a move (1-4) only goes out when I can SEE them, they're in reach in front of me, and my
+              /// character has been turned toward them for a moment (on controller it faces where the stick pushes).
+              /// No more moves into thin air, at nobody, or the wrong way.
+              var canMove = false, faceSince = 1e18
               var blindUntil = 0.0, blindDir = 1.0, blindDoneAt = -1e9
               var rampageAt: Double? = nil, finalHuntLeft = true
               private var baseKit: ([(String, Double)], String?, Bool)? = nil
@@ -2249,6 +2253,15 @@ jobs:
                   if copyOn, let t = t, copyStep(t, unit: unit, mx: mx, feet: feet, W: W, H: H, now: now) { return }
 
                   let closeEnemy = (t != nil && t!.h >= 0.5 * unit) || (t == nil && lastSeenClose && now - targetSeen < 1.5)
+                  if let t = t {
+                      let sz = max(t.h, 0.7 * t.w)                                    // (lying down: wide, not tall)
+                      let dfe = t.y2 - feet
+                      let inFront = sz >= 0.55 * unit && abs(t.cx - mx) <= 0.9 * unit && dfe > -1.3 * unit && dfe < 0.6 * unit
+                      if inFront { faceSince = min(faceSince, now) } else { faceSince = 1e18 }
+                  } else {
+                      faceSince = 1e18
+                  }
+                  canMove = now - faceSince >= 0.2
 
                   // hurt, but nobody close on screen: someone's hitting me from behind / off-screen
                   let seeClose = t != nil && t!.h >= 0.45 * unit
@@ -2457,7 +2470,7 @@ jobs:
                       let near = size >= 0.6 && abs(t.cx - mx) <= 1.0 * unit && -1.2 * unit <= dmid && dmid <= 0.9 * unit
                       state = "ENEMY DOWN"
                       aim(t.cx - mx, W, gain: 0.5)
-                      if near, let sk = stompKey, moveReady(sk, now) {
+                      if near && canMove, let sk = stompKey, moveReady(sk, now) {
                           walkTo(false)
                           pressMove(sk, 15.0, now)
                           busyUntil = now + Cfg.MOVE_PAUSE
@@ -2490,8 +2503,7 @@ jobs:
                               let dmid = t.cy - feet
                               nearT = t.h >= 0.4 * unit && abs(t.cx - mx) <= 1.2 * unit && -1.5 * unit <= dmid && dmid <= 0.9 * unit
                           }
-                          let hidden = t == nil && (merged(me, W, H) || (lastSeenClose && now - targetSeen < 1.0))
-                          if nearT || hidden {
+                          if nearT && canMove {
                               walkTo(false)
                               if let t = t { aim(t.cx - mx, W, gain: 0.5) }
                               pressMove(sk, 15.0, now)
@@ -2587,7 +2599,7 @@ jobs:
                           _ = t
                           return
                       }
-                      if Cfg.GRAB_BLOCKER_ON, let sk = blockBreaker, guarding || notLanding, moveReady(sk, now),
+                      if Cfg.GRAB_BLOCKER_ON, canMove, let sk = blockBreaker, guarding || notLanding, moveReady(sk, now),
                          now - lastHit >= Cfg.MOVE_HIT_LOCK, now >= busyUntil {
                           pressMove(sk, 15.0, now)
                           busyUntil = now + Cfg.MOVE_PAUSE
@@ -2610,7 +2622,7 @@ jobs:
                           var ready: [String: Bool] = [:]
                           for (k, _) in moves where !(Cfg.ENEMY_DOWN_ON && k == stompKey && !rampage) { ready[k] = moveReady(k, now) }
                           var pickK: String? = nil
-                          if rampage && finalHuntLeft && !guarding, let t = t, t.h >= 0.6 * unit, abs(t.cx - mx) < 0.7 * unit {
+                          if rampage && finalHuntLeft && !guarding && canMove, let t = t, t.h >= 0.6 * unit, abs(t.cx - mx) < 0.7 * unit {
                               pressMove("2", 999, now)                  // The Final Hunt: one shot, only up close
                               finalHuntLeft = false
                               busyUntil = now + 2.5
@@ -2631,7 +2643,7 @@ jobs:
                           } else {
                               pickK = moves.first(where: { ready[$0.0] == true })?.0
                           }
-                          if let k = pickK {
+                          if let k = pickK, canMove {
                               pressMove(k, moves.first(where: { $0.0 == k })?.1 ?? 17, now)
                               busyUntil = now + Cfg.MOVE_PAUSE
                               m1s = 0
@@ -2977,8 +2989,10 @@ jobs:
                       inp.jump(); tJump = now
                   case "mv1", "mv2", "mv3":
                       let key = String(a.last!)
-                      pressMove(key, moves.first(where: { $0.0 == key })?.1 ?? 17, now)
-                      busyUntil = now + Cfg.MOVE_PAUSE
+                      if canMove {
+                          pressMove(key, moves.first(where: { $0.0 == key })?.1 ?? 17, now)
+                          busyUntil = now + Cfg.MOVE_PAUSE
+                      }
                   default:
                       break
                   }
